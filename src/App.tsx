@@ -60,6 +60,7 @@ import { syncAllMarketQuotes } from './services/marketData'
 import {
   exportPortfolioBackupJSON,
   importPortfolioBackupInteractive,
+  isTauriRuntime,
   loadPortfolioState,
   sanitizePersistedState,
   sanitizeSettings,
@@ -108,6 +109,24 @@ export function App() {
     }, 5200)
   }, [])
 
+  // Desarma o watchdog HTML (4s) e notifica o watchdog Rust (5s) que o React montou com sucesso
+  useEffect(() => {
+    const win = window as unknown as {
+      __APP_MOUNTED__?: boolean
+      __DISARM_BOOT_WATCHDOG__?: () => void
+    }
+    win.__APP_MOUNTED__ = true
+    win.__DISARM_BOOT_WATCHDOG__?.()
+
+    if (isTauriRuntime()) {
+      void import('@tauri-apps/api/core')
+        .then(({ invoke }) => invoke('frontend_ready'))
+        .catch(() => {
+          // Ignore if command is unavailable in non-Tauri environments
+        })
+    }
+  }, [])
+
   useEffect(() => {
     let active = true
     ;(async () => {
@@ -145,7 +164,8 @@ export function App() {
     }
     if (!hasPendingSaveRef.current) return
     hasPendingSaveRef.current = false
-    void savePortfolioState(latestStateRef.current).catch(() => {
+    // No fechamento da janela, grava apenas em disco (Rust) + localStorage sem abrir nova transação IndexedDB no EBWebView
+    void savePortfolioState(latestStateRef.current, { skipIndexedDB: true }).catch(() => {
       // Never propagate unhandled storage rejections to the UI thread
     })
   }, [])

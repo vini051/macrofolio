@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="pt-BR" class="dark">
+<html lang="pt-BR" class="dark" style="background-color: #090d16; color: #f8fafc">
   <head>
     <meta charset="UTF-8" />
     <link
@@ -18,10 +18,138 @@
     <link
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
       rel="stylesheet"
+      media="print"
+      onload="this.media='all'"
     />
+    <noscript>
+      <link
+        href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
+        rel="stylesheet"
+      />
+    </noscript>
   </head>
-  <body class="antialiased selection:bg-emerald-500/20 selection:text-emerald-300">
-    <div id="root"></div>
+  <body
+    style="margin: 0; min-height: 100vh; background-color: #090d16; color: #f8fafc"
+    class="antialiased selection:bg-emerald-500/20 selection:text-emerald-300"
+  >
+    <div id="root" style="min-height: 100vh; background-color: #090d16"></div>
+    <script>
+      ;(function () {
+        window.__APP_BOOTED__ = false
+        window.__APP_MOUNTED__ = false
+        var bootError = ''
+
+        function markDomBooted() {
+          window.__APP_BOOTED__ = true
+        }
+
+        if (document.readyState === 'loading') {
+          document.addEventListener('DOMContentLoaded', markDomBooted, { once: true })
+        } else {
+          markDomBooted()
+        }
+
+        window.addEventListener('error', function (ev) {
+          if (!window.__APP_MOUNTED__ && !bootError) {
+            bootError = (ev && ev.message) || 'Erro inesperado durante o carregamento.'
+          }
+        })
+
+        window.addEventListener('unhandledrejection', function (ev) {
+          if (!window.__APP_MOUNTED__ && !bootError) {
+            var reason = ev && ev.reason
+            bootError =
+              (reason && reason.message) ||
+              (typeof reason === 'string' ? reason : 'Promessa rejeitada na inicialização.')
+          }
+        })
+
+        function renderRecoveryScreen() {
+          var root = document.getElementById('root')
+          if (!root || window.__APP_MOUNTED__ || root.childElementCount > 0) return
+
+          root.innerHTML = ''
+          var wrap = document.createElement('div')
+          wrap.style.cssText =
+            'min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:#090d16;color:#f8fafc;font-family:system-ui,-apple-system,Segoe UI,sans-serif;box-sizing:border-box;'
+
+          var card = document.createElement('div')
+          card.style.cssText =
+            'width:100%;max-width:440px;border-radius:16px;border:1px solid rgba(255,255,255,0.12);background:#11161f;padding:24px;box-shadow:0 20px 50px rgba(0,0,0,0.5);'
+
+          var title = document.createElement('h1')
+          title.textContent = 'MacroFolio demorou para iniciar'
+          title.style.cssText = 'margin:0;font-size:18px;font-weight:700;color:#ffffff;'
+
+          var desc = document.createElement('p')
+          desc.textContent =
+            'A interface não respondeu em 4 segundos. Você pode recarregar o aplicativo ou limpar o cache local do WebView para destravar a inicialização.'
+          desc.style.cssText = 'margin:10px 0 0;font-size:13px;line-height:1.5;color:#cbd5e1;'
+
+          card.appendChild(title)
+          card.appendChild(desc)
+
+          if (bootError) {
+            var pre = document.createElement('pre')
+            pre.textContent = bootError
+            pre.style.cssText =
+              'margin:12px 0 0;padding:10px;border-radius:8px;background:rgba(0,0,0,0.45);color:#fda4af;font-size:12px;overflow:auto;max-height:110px;white-space:pre-wrap;'
+            card.appendChild(pre)
+          }
+
+          var actions = document.createElement('div')
+          actions.style.cssText = 'margin-top:18px;display:flex;gap:10px;flex-wrap:wrap;'
+
+          var reloadBtn = document.createElement('button')
+          reloadBtn.type = 'button'
+          reloadBtn.textContent = 'Recarregar'
+          reloadBtn.style.cssText =
+            'cursor:pointer;border:none;border-radius:10px;background:#059669;color:#ffffff;padding:10px 16px;font-size:13px;font-weight:600;'
+          reloadBtn.onclick = function () {
+            window.location.reload()
+          }
+
+          var clearBtn = document.createElement('button')
+          clearBtn.type = 'button'
+          clearBtn.textContent = 'Limpar Cache Local'
+          clearBtn.style.cssText =
+            'cursor:pointer;border:1px solid rgba(255,255,255,0.18);border-radius:10px;background:rgba(255,255,255,0.06);color:#e2e8f0;padding:10px 16px;font-size:13px;font-weight:600;'
+          clearBtn.onclick = function () {
+            clearBtn.disabled = true
+            clearBtn.textContent = 'Limpando...'
+            try {
+              localStorage.clear()
+            } catch (_) {}
+            try {
+              sessionStorage.clear()
+            } catch (_) {}
+            try {
+              if (typeof indexedDB !== 'undefined') {
+                indexedDB.deleteDatabase('macrofolio_local_db')
+              }
+            } catch (_) {}
+            setTimeout(function () {
+              window.location.reload()
+            }, 250)
+          }
+
+          actions.appendChild(reloadBtn)
+          actions.appendChild(clearBtn)
+          card.appendChild(actions)
+          wrap.appendChild(card)
+          root.appendChild(wrap)
+        }
+
+        var watchdogTimer = setTimeout(renderRecoveryScreen, 4000)
+        window.__DISARM_BOOT_WATCHDOG__ = function () {
+          window.__APP_MOUNTED__ = true
+          if (watchdogTimer) {
+            clearTimeout(watchdogTimer)
+            watchdogTimer = null
+          }
+        }
+      })()
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

@@ -646,17 +646,22 @@ export async function loadPortfolioState(): Promise<PersistedPortfolioState> {
   return initial
 }
 
-export async function savePortfolioState(state: PersistedPortfolioState): Promise<void> {
+export async function savePortfolioState(
+  state: PersistedPortfolioState,
+  options?: { skipIndexedDB?: boolean },
+): Promise<void> {
   const safeState = sanitizePersistedState(state)
 
   if (isTauriRuntime()) {
     await writeToTauriDiskFile(safeState)
   }
 
-  try {
-    await writeToIndexedDB(safeState)
-  } catch {
-    // Fallback to localStorage
+  if (!options?.skipIndexedDB) {
+    try {
+      await writeToIndexedDB(safeState)
+    } catch {
+      // Fallback to localStorage
+    }
   }
 
   try {

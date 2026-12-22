@@ -2,14 +2,55 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, Once};
 use std::time::Duration;
-use tauri::{Manager, Monitor, PhysicalSize, RunEvent, WindowEvent};
+use tauri::{LogicalSize, Manager, Monitor, PhysicalSize, WindowEvent};
 
+static WEBVIEW2_ENV_INIT: Once = Once::new();
 static EXITING: AtomicBool = AtomicBool::new(false);
+static FRONTEND_READY: AtomicBool = AtomicBool::new(false);
+static WATCHDOG_RELOADED: AtomicBool = AtomicBool::new(false);
+static FILE_IO_LOCK: Mutex<()> = Mutex::new(());
 
 const PORTFOLIO_DATA_FILE: &str = "portfolio-data.json";
 const PORTFOLIO_BACKUP_FILE: &str = "portfolio-data.bak.json";
 const PORTFOLIO_TMP_FILE: &str = "portfolio-data.json.tmp";
+
+/// Configura os argumentos do Chromium/WebView2 antes de inicializar o Tauri Builder.
+/// - Elimina tela preta por oclusão nativa, falha de MPO/DirectComposition e cache de shader GPU corrompido.
+/// - Suprime restauração automática de sessão corrompida do Chromium.
+/// - Suporta `--safe-mode` ou `--software-rendering` na linha de comando (injeta `--disable-gpu`).
+/// - Remove `--disable-gpu-vsync` caso herdado do ambiente (instável em monitores de alta taxa no Windows 11).
+pub fn configure_webview2_env() {
+    WEBVIEW2_ENV_INIT.call_once(|| {
+        let mut args = vec![
+            "--disable-features=CalculateNativeWinOcclusion,msWebOOUI",
+            "--disable-gpu-shader-disk-cache",
+            "--use-angle=d3d11",
+            "--disable-session-crashed-bubble",
+            "--disable-restore-session-state",
+            "--no-first-run",
+        ];
+
+        let safe_mode = std::env::args().any(|arg| {
+            let normalized = arg.trim().to_ascii_lowercase();
+            normalized == "--safe-mode" || normalized == "--software-rendering"
+        });
+
+        if safe_mode {
+            args.push("--disable-gpu");
+        }
+
+        let inherited = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
+        let extra_flags: Vec<&str> = inherited
+            .split_whitespace()
+            .filter(|flag| *flag != "--disable-gpu-vsync" && !args.contains(flag))
+            .collect();
+
+        args.extend(extra_flags);
+        std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", args.join(" "));
+    });
+}
 
 /// Lê e valida que o arquivo existe, não está vazio e contém JSON estruturalmente válido.
 fn read_valid_json_file(path: &Path) -> Option<String> {
@@ -25,7 +66,8 @@ fn read_valid_json_file(path: &Path) -> Option<String> {
 /// evitando corrupção em caso de queda de energia ou encerramento abrupto.
 fn write_atomic_file(target: &Path, tmp: &Path, payload: &str) -> Result<(), String> {
     {
-        let mut file = File::create(tmp).map_err(|e| format!("Falha ao criar arquivo temporário: {e}"))?;
+        let mut file =
+            File::create(tmp).map_err(|e| format!("Falha ao criar arquivo temporário: {e}"))?;
         file.write_all(payload.as_bytes())
             .map_err(|e| format!("Falha ao gravar arquivo temporário: {e}"))?;
         file.sync_all()
@@ -34,18 +76,29 @@ fn write_atomic_file(target: &Path, tmp: &Path, payload: &str) -> Result<(), Str
 
     if let Err(rename_err) = fs::rename(tmp, target) {
         // Fallback seguro caso o rename falhe por bloqueio transitório no Windows (ex.: antivírus)
-        fs::copy(tmp, target)
-            .map_err(|copy_err| format!("Falha ao substituir arquivo ({rename_err}; fallback: {copy_err})"))?;
+        fs::copy(tmp, target).map_err(|copy_err| {
+            format!("Falha ao substituir arquivo ({rename_err}; fallback: {copy_err})")
+        })?;
         let _ = fs::remove_file(tmp);
     }
 
     Ok(())
 }
 
+/// Sinaliza ao backend Rust que o React montou com sucesso, desarmando o watchdog de boot de 5s.
+#[tauri::command]
+fn frontend_ready() {
+    FRONTEND_READY.store(true, Ordering::SeqCst);
+}
+
 /// Carrega o estado da carteira do disco (`app_data_dir()/portfolio-data.json`),
 /// com recuperação automática a partir de `portfolio-data.bak.json` caso o principal esteja corrompido.
 #[tauri::command]
 fn load_portfolio_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let _guard = FILE_IO_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
     let dir = app
         .path()
         .app_data_dir()
@@ -74,6 +127,10 @@ fn save_portfolio_file(app: tauri::AppHandle, payload: String) -> Result<(), Str
     serde_json::from_str::<serde_json::Value>(&payload)
         .map_err(|e| format!("Payload JSON inválido para persistência em disco: {e}"))?;
 
+    let _guard = FILE_IO_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
     let dir = app
         .path()
         .app_data_dir()
@@ -94,15 +151,23 @@ fn save_portfolio_file(app: tauri::AppHandle, payload: String) -> Result<(), Str
     write_atomic_file(&main_path, &tmp_path, &payload)
 }
 
-/// Remove os arquivos locais de persistência (usado pelo fluxo de recuperação do ErrorBoundary).
+/// Remove os arquivos locais de persistência (usado pelo fluxo de recuperação do ErrorBoundary/Watchdog).
 #[tauri::command]
 fn clear_portfolio_files(app: tauri::AppHandle) -> Result<(), String> {
+    let _guard = FILE_IO_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
     let dir = app
         .path()
         .app_data_dir()
         .map_err(|e| format!("Não foi possível resolver app_data_dir: {e}"))?;
 
-    for name in [PORTFOLIO_DATA_FILE, PORTFOLIO_BACKUP_FILE, PORTFOLIO_TMP_FILE] {
+    for name in [
+        PORTFOLIO_DATA_FILE,
+        PORTFOLIO_BACKUP_FILE,
+        PORTFOLIO_TMP_FILE,
+    ] {
         let path = dir.join(name);
         if path.exists() {
             let _ = fs::remove_file(path);
@@ -135,7 +200,7 @@ fn is_window_within_monitor(
     let overlap_x = win_right.min(mon_right) - win_x.max(mon_left);
     let overlap_y = win_bottom.min(mon_bottom) - win_y.max(mon_top);
 
-    // Título/barra superior precisa estar acessível dentro do monitor
+    // Barra superior precisa estar acessível dentro do monitor
     win_y >= mon_top.saturating_sub(24)
         && win_y <= mon_bottom.saturating_sub(min_visible_px)
         && overlap_x >= min_visible_px
@@ -143,8 +208,38 @@ fn is_window_within_monitor(
 }
 
 /// Garante que a janela principal abra visível, desminimizada, focada e dentro
-/// dos limites seguros de um monitor válido (forçando `window.center()` se estiver fora).
+/// dos limites seguros de um monitor conectado. Caso esteja fora dos limites
+/// (ex.: `x < -10000`, `y < -10000` ou tamanho zero), desminimiza, redimensiona
+/// para `1280x800` e executa `window.center()`.
 fn ensure_safe_window_bounds(window: &tauri::WebviewWindow) {
+    let monitors = window.available_monitors().unwrap_or_default();
+
+    let needs_reset = match (window.outer_position(), window.outer_size()) {
+        (Ok(win_pos), Ok(win_size)) => {
+            let invalid_coords = win_pos.x < -10_000 || win_pos.y < -10_000;
+            let invalid_size = win_size.width < 200 || win_size.height < 200;
+            let inside_any_monitor = !monitors.is_empty()
+                && monitors.iter().any(|m| {
+                    is_window_within_monitor(
+                        win_pos.x,
+                        win_pos.y,
+                        win_size.width,
+                        win_size.height,
+                        m,
+                    )
+                });
+            invalid_coords || invalid_size || (!monitors.is_empty() && !inside_any_monitor)
+        }
+        _ => true,
+    };
+
+    if needs_reset {
+        let _ = window.unminimize();
+        let _ = window.set_size(LogicalSize::new(1280.0, 800.0));
+        let _ = window.center();
+    }
+
+    // Clamp adicional caso a janela ainda ultrapasse a área útil do monitor atual/primário
     let target_monitor = window
         .current_monitor()
         .ok()
@@ -163,23 +258,9 @@ fn ensure_safe_window_bounds(window: &tauri::WebviewWindow) {
             let clamped_h = current_size.height.clamp(min_h, max_h);
             if clamped_w != current_size.width || clamped_h != current_size.height {
                 let _ = window.set_size(PhysicalSize::new(clamped_w, clamped_h));
+                let _ = window.center();
             }
         }
-    }
-
-    if let (Ok(win_pos), Ok(win_size)) = (window.outer_position(), window.outer_size()) {
-        let monitors = window.available_monitors().unwrap_or_default();
-        let invalid_size = win_size.width < 200 || win_size.height < 200;
-        let inside_any_monitor = !monitors.is_empty()
-            && monitors.iter().any(|m| {
-                is_window_within_monitor(win_pos.x, win_pos.y, win_size.width, win_size.height, m)
-            });
-
-        if invalid_size || !inside_any_monitor {
-            let _ = window.center();
-        }
-    } else {
-        let _ = window.center();
     }
 
     let _ = window.unminimize();
@@ -187,45 +268,68 @@ fn ensure_safe_window_bounds(window: &tauri::WebviewWindow) {
     let _ = window.set_focus();
 }
 
-/// Inicia encerramento limpo do app e ativa um watchdog de segurança para impedir
-/// que processos órfãos `msedgewebview2.exe` mantenham lock na pasta `EBWebView`.
-fn trigger_clean_exit(app_handle: &tauri::AppHandle) {
+/// Watchdog de boot (5s): se o frontend React não confirmar `frontend_ready` em até 5 segundos,
+/// força um reload automático único do WebView para destravar qualquer engasgo inicial do Chromium.
+fn spawn_boot_watchdog(app_handle: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(5));
+        if EXITING.load(Ordering::SeqCst) || FRONTEND_READY.load(Ordering::SeqCst) {
+            return;
+        }
+        if WATCHDOG_RELOADED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Some(main_window) = app_handle.get_webview_window("main") {
+            let _ = main_window.eval("window.location.reload()");
+        }
+    });
+}
+
+/// Encerramento limpo e atômico no Windows: oculta imediatamente a janela principal,
+/// aguarda 50ms para flush pendente e solicita `app.exit(0)` para teardown limpo do WebView2
+/// (liberando o lock de `EBWebView` sem deixar processos zumbis `msedgewebview2.exe`).
+fn trigger_clean_exit(window: &tauri::Window) {
     if EXITING.swap(true, Ordering::SeqCst) {
         return;
     }
 
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_millis(1200));
+    let _ = window.hide();
+    let app_handle = window.app_handle().clone();
+
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        app_handle.exit(0);
+
+        // Failsafe de último recurso caso o COM/WebView2 trave no teardown por >1.5s
+        std::thread::sleep(Duration::from_millis(1500));
         std::process::exit(0);
     });
-
-    app_handle.exit(0);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Evita perda de renderização GPU / tela preta após Alt+Tab ou oclusão de janela no WebView2 (Windows)
-    std::env::set_var(
-        "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-        "--disable-features=CalculateNativeWinOcclusion",
-    );
+    configure_webview2_env();
 
+    // Single Instance deve ser sempre o PRIMEIRO plugin registrado no Builder
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let builder = tauri::Builder::default().plugin(tauri_plugin_single_instance::init(
-        |app, _args, _cwd| {
+    let builder =
+        tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if EXITING.load(Ordering::SeqCst) {
+                return;
+            }
             if let Some(main_window) = app.get_webview_window("main") {
                 ensure_safe_window_bounds(&main_window);
             }
-        },
-    ));
+        }));
 
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let builder = tauri::Builder::default();
 
-    let app = builder
+    let app = match builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .invoke_handler(tauri::generate_handler![
+            frontend_ready,
             load_portfolio_file,
             save_portfolio_file,
             clear_portfolio_files
@@ -234,6 +338,7 @@ pub fn run() {
             if let Some(main_window) = app.get_webview_window("main") {
                 ensure_safe_window_bounds(&main_window);
             }
+            spawn_boot_watchdog(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -242,19 +347,27 @@ pub fn run() {
             }
 
             match event {
-                WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => {
-                    trigger_clean_exit(window.app_handle());
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    trigger_clean_exit(window);
+                }
+                WindowEvent::Destroyed => {
+                    if !EXITING.swap(true, Ordering::SeqCst) {
+                        window.app_handle().exit(0);
+                    }
                 }
                 _ => {}
             }
         })
         .build(tauri::generate_context!())
-        .expect("erro ao construir o aplicativo desktop MacroFolio");
-
-    app.run(|_app_handle, event| {
-        if let RunEvent::Exit = event {
-            // Encerramento imediato após o teardown do Tauri, sem processos presos em segundo plano.
-            std::process::exit(0);
+    {
+        Ok(app) => app,
+        Err(err) => {
+            eprintln!("[MacroFolio] Falha crítica ao construir o aplicativo Tauri: {err}");
+            return;
         }
-    });
+    };
+
+    // Permite que o runtime Tauri conclua o Drop limpo do WebView2/COM ao sair (sem matar via exit abrupto)
+    app.run(|_app_handle, _event| {});
 }

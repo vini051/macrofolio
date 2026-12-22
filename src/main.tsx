@@ -5,12 +5,16 @@ import { AppErrorBoundary } from './components/AppErrorBoundary.tsx'
 import { PrivacyProvider } from './context/PrivacyContext.tsx'
 import './index.css'
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <AppErrorBoundary>
-      <PrivacyProvider>
-        <App />
-      </PrivacyProvider>
-    </AppErrorBoundary>
-  </StrictMode>,
-)
+const rootElement = document.getElementById('root')
+
+if (rootElement) {
+  createRoot(rootElement).render(
+    <StrictMode>
+      <AppErrorBoundary>
+        <PrivacyProvider>
+          <App />
+        </PrivacyProvider>
+      </AppErrorBoundary>
+    </StrictMode>,
+  )
+}
