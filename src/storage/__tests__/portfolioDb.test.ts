@@ -1,14 +1,28 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { DEFAULT_SETTINGS, DEFAULT_UI_STATE, DEFAULT_USD_BRL_RATE } from '../../data/seedPortfolio'
 import {
+  createSamplePortfolioState,
+  DEFAULT_SETTINGS,
+  DEFAULT_UI_STATE,
+  DEFAULT_USD_BRL_RATE,
+} from '../../data/seedPortfolio'
+import {
+  buildPortfolioBackupJSON,
+  clearPersistedStorage,
   loadPortfolioState,
+  parsePortfolioBackupJSON,
   sanitizeGraphViewport,
   sanitizePersistedState,
   sanitizeSettings,
   sanitizeUIState,
 } from '../portfolioDb'
+import {
+  deleteSecureApiToken,
+  getSecureApiToken,
+  saveSecureApiToken,
+  WEB_ISOLATED_TOKEN_KEY,
+} from '../secureVault'
 
-describe('portfolioDb hydration & sanitization resilience', () => {
+describe('portfolioDb hydration, sanitization & credential isolation', () => {
   const originalLocalStorage = globalThis.localStorage
 
   afterEach(() => {
@@ -34,16 +48,16 @@ describe('portfolioDb hydration & sanitization resilience', () => {
     expect(sanitizeGraphViewport('corrupted')).toBeNull()
   })
 
-  it('sanitizes invalid settings and UI state back to safe defaults', () => {
-    expect(
-      sanitizeSettings({
-        targetLockMode: 'broken',
-        onTargetTolerancePct: Number.NaN,
-        sweepLeftoverCash: 'yes',
-        brapiToken: 123,
-        theme: 'sepia',
-      }),
-    ).toEqual(DEFAULT_SETTINGS)
+  it('sanitizes invalid settings, strips legacy brapiToken, and resets invalid UI state', () => {
+    const cleanSettings = sanitizeSettings({
+      targetLockMode: 'broken',
+      onTargetTolerancePct: Number.NaN,
+      sweepLeftoverCash: 'yes',
+      brapiToken: 'SHOULD_NEVER_PERSIST_IN_SETTINGS',
+      theme: 'sepia',
+    })
+    expect(cleanSettings).toEqual(DEFAULT_SETTINGS)
+    expect('brapiToken' in cleanSettings).toBe(false)
 
     expect(
       sanitizeUIState({
@@ -158,5 +172,55 @@ describe('portfolioDb hydration & sanitization resilience', () => {
     expect(state.root.children.length).toBeGreaterThan(0)
     expect(Number.isFinite(state.usdBrlRate)).toBe(true)
     expect(state.uiState.graphViewport).toBeNull()
+  })
+
+  it('never leaks brapiToken in exported JSON backup and preserves vault token across import/clear', async () => {
+    const store = new Map<string, string>()
+    Object.defineProperty(globalThis, 'localStorage', {
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, v)
+        },
+        removeItem: (k: string) => {
+          store.delete(k)
+        },
+      },
+      configurable: true,
+      writable: true,
+    })
+
+    await saveSecureApiToken('demo-secret-token-xyz')
+    expect(await getSecureApiToken()).toBe('demo-secret-token-xyz')
+    expect(store.get(WEB_ISOLATED_TOKEN_KEY)).toBe('demo-secret-token-xyz')
+
+    // Even if a dirty object somehow had brapiToken injected, backup export strips it
+    const dirtyState = createSamplePortfolioState() as unknown as Record<string, unknown>
+    ;(dirtyState.settings as Record<string, unknown>).brapiToken = 'LEAK_ATTEMPT'
+
+    const exportedJson = buildPortfolioBackupJSON(dirtyState as never)
+    expect(exportedJson).not.toContain('brapiToken')
+    expect(exportedJson).not.toContain('LEAK_ATTEMPT')
+    expect(exportedJson).not.toContain('demo-secret-token-xyz')
+
+    // Importing a legacy backup containing brapiToken strips it and leaves the vault untouched
+    const legacyBackup = JSON.stringify({
+      app: 'MacroFolio',
+      data: {
+        ...createSamplePortfolioState(),
+        settings: { ...DEFAULT_SETTINGS, brapiToken: 'LEGACY_BACKUP_TOKEN' },
+      },
+    })
+    const imported = parsePortfolioBackupJSON(legacyBackup)
+    expect('brapiToken' in imported.settings).toBe(false)
+    expect(await getSecureApiToken()).toBe('demo-secret-token-xyz')
+
+    // Clearing persisted portfolio storage never deletes the isolated API token
+    await clearPersistedStorage()
+    expect(await getSecureApiToken()).toBe('demo-secret-token-xyz')
+
+    // Explicit deletion removes the token cleanly
+    await deleteSecureApiToken()
+    expect(await getSecureApiToken()).toBe('')
   })
 })

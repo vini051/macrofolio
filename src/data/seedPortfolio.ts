@@ -9,7 +9,6 @@ export const DEFAULT_SETTINGS: PortfolioSettings = {
   targetLockMode: 'auto_proportional',
   onTargetTolerancePct: 0.5,
   sweepLeftoverCash: true,
-  brapiToken: '',
   theme: 'dark',
 }
 

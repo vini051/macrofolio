@@ -98,7 +98,6 @@ export function sanitizeSettings(raw: unknown): PortfolioSettings {
       ? s.sweepLeftoverCash
       : DEFAULT_SETTINGS.sweepLeftoverCash
 
-  const brapiToken = typeof s.brapiToken === 'string' ? s.brapiToken : DEFAULT_SETTINGS.brapiToken
   const theme: 'dark' | 'light' =
     s.theme === 'dark' || s.theme === 'light' ? s.theme : DEFAULT_SETTINGS.theme
 
@@ -106,7 +105,6 @@ export function sanitizeSettings(raw: unknown): PortfolioSettings {
     targetLockMode,
     onTargetTolerancePct,
     sweepLeftoverCash,
-    brapiToken,
     theme,
   }
 }
@@ -689,6 +687,20 @@ interface SaveFilePickerHandle {
 }
 
 /**
+ * Builds the sanitized JSON backup string, guaranteeing credentials (such as brapiToken)
+ * are never included in exported files.
+ */
+export function buildPortfolioBackupJSON(state: PersistedPortfolioState): string {
+  const sanitized = sanitizePersistedState(state)
+  const payload = {
+    app: 'MacroFolio',
+    exportedAt: new Date().toISOString(),
+    data: sanitized,
+  }
+  return JSON.stringify(payload, null, 2)
+}
+
+/**
  * Exports full portfolio backup as JSON:
  * 1) Inside Tauri desktop (Windows): uses native "Save As" dialog + @tauri-apps/plugin-fs.
  * 2) In modern Chromium browsers: uses File System Access API (showSaveFilePicker) when available.
@@ -697,12 +709,7 @@ interface SaveFilePickerHandle {
 export async function exportPortfolioBackupJSON(
   state: PersistedPortfolioState,
 ): Promise<ExportBackupResult> {
-  const payload = {
-    app: 'MacroFolio',
-    exportedAt: new Date().toISOString(),
-    data: state,
-  }
-  const jsonContent = JSON.stringify(payload, null, 2)
+  const jsonContent = buildPortfolioBackupJSON(state)
   const dateTag = new Date().toISOString().slice(0, 10)
   const defaultFilename = `macrofolio-backup-${dateTag}.json`
 

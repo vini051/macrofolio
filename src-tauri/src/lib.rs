@@ -17,6 +17,9 @@ const PORTFOLIO_DATA_FILE: &str = "portfolio-data.json";
 const PORTFOLIO_BACKUP_FILE: &str = "portfolio-data.bak.json";
 const PORTFOLIO_TMP_FILE: &str = "portfolio-data.json.tmp";
 
+const KEYRING_SERVICE: &str = "com.macrofolio.desktop";
+const KEYRING_BRAPI_USER: &str = "brapi_token";
+
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const ALLOWED_QUOTE_HOSTS: &[&str] = &[
@@ -157,6 +160,47 @@ async fn fetch_url_text(url: String, timeout_ms: Option<u64>) -> Result<String, 
         .text()
         .await
         .map_err(|e| format!("Erro ao ler resposta de {host}: {e}"))
+}
+
+fn brapi_keyring_entry() -> Result<keyring::Entry, String> {
+    keyring::Entry::new(KEYRING_SERVICE, KEYRING_BRAPI_USER)
+        .map_err(|e| format!("Falha ao inicializar entrada no cofre de credenciais: {e}"))
+}
+
+/// Salva ou atualiza o token da API brapi.dev no Gerenciador de Credenciais nativo do Windows.
+/// Se o token estiver vazio (ou só espaços), remove a credencial do cofre.
+#[tauri::command]
+fn save_api_token(token: String) -> Result<(), String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return delete_api_token();
+    }
+
+    let entry = brapi_keyring_entry()?;
+    entry
+        .set_password(trimmed)
+        .map_err(|e| format!("Falha ao salvar token no cofre do sistema: {e}"))
+}
+
+/// Recupera o token da API brapi.dev do cofre nativo (retorna string vazia se não configurado).
+#[tauri::command]
+fn get_api_token() -> Result<String, String> {
+    let entry = brapi_keyring_entry()?;
+    match entry.get_password() {
+        Ok(secret) => Ok(secret),
+        Err(keyring::Error::NoEntry) => Ok(String::new()),
+        Err(e) => Err(format!("Falha ao ler token do cofre do sistema: {e}")),
+    }
+}
+
+/// Remove a credencial da API brapi.dev do cofre nativo (ignora se já não existir).
+#[tauri::command]
+fn delete_api_token() -> Result<(), String> {
+    let entry = brapi_keyring_entry()?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(format!("Falha ao remover token do cofre do sistema: {e}")),
+    }
 }
 
 /// Carrega o estado da carteira do disco (`app_data_dir()/portfolio-data.json`),
@@ -399,6 +443,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             frontend_ready,
             fetch_url_text,
+            save_api_token,
+            get_api_token,
+            delete_api_token,
             load_portfolio_file,
             save_portfolio_file,
             clear_portfolio_files

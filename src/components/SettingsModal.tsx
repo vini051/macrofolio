@@ -1,12 +1,25 @@
-import { Download, RotateCcw, Trash2, Upload, X } from 'lucide-react'
+import {
+  Download,
+  Eye,
+  EyeOff,
+  KeyRound,
+  RotateCcw,
+  ShieldCheck,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react'
 import { useState } from 'react'
 import type { PortfolioSettings, TargetLockMode } from '../types/portfolio'
 
 interface SettingsModalProps {
   open: boolean
   settings: PortfolioSettings
+  brapiToken: string
+  isDesktopVault: boolean
   onClose: () => void
   onUpdateSettings: (patch: Partial<PortfolioSettings>) => void
+  onSaveApiToken: (token: string) => Promise<void>
   onExportBackup: () => Promise<void>
   onImportBackup: () => Promise<void>
   onRestoreSample: () => void
@@ -16,17 +29,55 @@ interface SettingsModalProps {
 export function SettingsModal({
   open,
   settings,
+  brapiToken,
+  isDesktopVault,
   onClose,
   onUpdateSettings,
+  onSaveApiToken,
   onExportBackup,
   onImportBackup,
   onRestoreSample,
   onRequestClearPortfolio,
 }: SettingsModalProps) {
   const [confirmSample, setConfirmSample] = useState(false)
-  const [busyAction, setBusyAction] = useState<'export' | 'import' | null>(null)
+  const [busyAction, setBusyAction] = useState<'export' | 'import' | 'token' | null>(null)
+  const [tokenDraftOverride, setTokenDraftOverride] = useState<string | null>(null)
+  const [showToken, setShowToken] = useState(false)
 
   if (!open) return null
+
+  const tokenDraft = tokenDraftOverride ?? brapiToken
+  const tokenDirty = tokenDraft.trim() !== brapiToken.trim()
+
+  const handleClose = () => {
+    setTokenDraftOverride(null)
+    setShowToken(false)
+    setConfirmSample(false)
+    onClose()
+  }
+
+  const handleSaveToken = async () => {
+    if (busyAction) return
+    setBusyAction('token')
+    try {
+      await onSaveApiToken(tokenDraft)
+      setTokenDraftOverride(null)
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleClearToken = async () => {
+    if (busyAction) return
+    setBusyAction('token')
+    try {
+      await onSaveApiToken('')
+      setTokenDraftOverride(null)
+      setShowToken(false)
+    } finally {
+      setBusyAction(null)
+    }
+  }
 
   const handleExport = async () => {
     if (busyAction) return
@@ -43,7 +94,7 @@ export function SettingsModal({
     setBusyAction('import')
     try {
       await onImportBackup()
-      onClose()
+      handleClose()
     } finally {
       setBusyAction(null)
     }
@@ -56,7 +107,7 @@ export function SettingsModal({
       aria-label="Configurações da Carteira"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose()
+        if (e.target === e.currentTarget) handleClose()
       }}
     >
       <div className="surface-panel max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl p-6 shadow-2xl">
@@ -66,12 +117,12 @@ export function SettingsModal({
               Configurações &amp; Dados Locais
             </h2>
             <p className="text-xs text-[var(--text-secondary)]">
-              Persistência 100% local (IndexedDB) com diálogo nativo Windows (Tauri).
+              Persistência 100% local com cofre nativo de credenciais e backup JSON seguro.
             </p>
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleClose}
             className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]"
           >
             <X className="h-4 w-4" />
@@ -155,19 +206,81 @@ export function SettingsModal({
             </div>
           </div>
 
-          <div>
-            <label className="mb-1 block text-xs font-semibold text-[var(--text-primary)]">
-              Token gratuito brapi.dev (Opcional — B3)
-            </label>
-            <input
-              type="text"
-              value={settings.brapiToken}
-              onChange={(e) => onUpdateSettings({ brapiToken: e.target.value })}
-              placeholder="Cole seu token gratuito do brapi.dev (opcional)"
-              className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-emerald-500"
-            />
-            <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
-              Salvo apenas localmente no seu dispositivo para atualizar todos os ativos da B3 e FIIs.
+          {/* Secure Vault API Token */}
+          <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-3.5">
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <label
+                htmlFor="input-brapi-token"
+                className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]"
+              >
+                <KeyRound className="h-3.5 w-3.5 text-emerald-500" />
+                <span>Token gratuito brapi.dev (Opcional — B3)</span>
+              </label>
+              {brapiToken && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                  <ShieldCheck className="h-3 w-3" />
+                  {isDesktopVault ? 'No Cofre Windows' : 'Salvo isoladamente'}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <div className="relative flex-1">
+                <input
+                  id="input-brapi-token"
+                  type={showToken ? 'text' : 'password'}
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={tokenDraft}
+                  onChange={(e) => setTokenDraftOverride(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && tokenDirty) {
+                      e.preventDefault()
+                      void handleSaveToken()
+                    }
+                  }}
+                  placeholder="Cole seu token gratuito do brapi.dev (opcional)"
+                  className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] py-2 pr-9 pl-3 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-emerald-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowToken((prev) => !prev)}
+                  title={showToken ? 'Ocultar token' : 'Mostrar token'}
+                  aria-label={showToken ? 'Ocultar token' : 'Mostrar token'}
+                  className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-1 text-[var(--text-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+                >
+                  {showToken ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                </button>
+              </div>
+
+              <button
+                id="btn-save-brapi-token"
+                type="button"
+                disabled={busyAction !== null || !tokenDirty}
+                onClick={handleSaveToken}
+                className="shrink-0 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {busyAction === 'token' ? 'Salvando...' : 'Salvar'}
+              </button>
+
+              {brapiToken && (
+                <button
+                  id="btn-delete-brapi-token"
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={handleClearToken}
+                  title="Remover token do cofre"
+                  className="shrink-0 rounded-lg border border-rose-500/35 bg-rose-500/10 p-2 text-rose-600 transition hover:bg-rose-500/20 disabled:opacity-50 dark:text-rose-300"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+              {isDesktopVault
+                ? 'Armazenado de forma criptografada no Gerenciador de Credenciais nativo do Windows. Nunca é exportado no backup .json nem apagado ao importar ou zerar a carteira.'
+                : 'Isolado do estado da carteira e nunca incluído no backup .json nem apagado ao importar ou zerar a carteira.'}
             </p>
           </div>
 
@@ -177,7 +290,7 @@ export function SettingsModal({
               Backup &amp; Portabilidade (JSON)
             </div>
             <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-              Salve ou restaure toda a árvore, metas, quantidades, tickers de API e histórico de aportes usando o diálogo nativo do sistema.
+              Salve ou restaure toda a árvore, metas, quantidades, tickers de API e histórico de aportes (sem incluir credenciais privadas).
             </p>
             <div className="mt-3 flex flex-wrap gap-2">
               <button

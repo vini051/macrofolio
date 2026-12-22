@@ -246,8 +246,6 @@ export interface PortfolioSettings {
   onTargetTolerancePct: number
   /** Whether to greedily spend leftover cash from integer share rounding on whole shares */
   sweepLeftoverCash: boolean
-  /** Optional free brapi.dev token for expanded B3 ticker quota */
-  brapiToken: string
   theme: 'dark' | 'light'
 }
 

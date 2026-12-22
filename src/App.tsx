@@ -67,6 +67,7 @@ import {
   sanitizeUIState,
   savePortfolioState,
 } from './storage/portfolioDb'
+import { getSecureApiToken, saveSecureApiToken } from './storage/secureVault'
 import type {
   AssetNode,
   ContributionRecord,
@@ -87,6 +88,7 @@ export function App() {
     createSamplePortfolioState(),
   )
   const [hydrated, setHydrated] = useState(false)
+  const [brapiToken, setBrapiToken] = useState<string>('')
   const [activeSection, setActiveSection] = useState<PrimarySection>('portfolio')
   const [contributionInput, setContributionInput] = useState<string>('2.500,00')
   const [showShoppingPanel, setShowShoppingPanel] = useState<boolean>(false)
@@ -131,9 +133,13 @@ export function App() {
     let active = true
     ;(async () => {
       try {
-        const loaded = await loadPortfolioState()
+        const [loaded, savedToken] = await Promise.all([
+          loadPortfolioState(),
+          getSecureApiToken(),
+        ])
         if (!active) return
         setState(sanitizePersistedState(loaded))
+        setBrapiToken(savedToken)
       } catch {
         if (!active) return
         setState(createSamplePortfolioState())
@@ -147,6 +153,32 @@ export function App() {
       active = false
     }
   }, [])
+
+  const handleSaveApiToken = useCallback(
+    async (rawToken: string) => {
+      const trimmed = rawToken.trim()
+      try {
+        await saveSecureApiToken(trimmed)
+        setBrapiToken(trimmed)
+        showToast(
+          trimmed
+            ? isTauriRuntime()
+              ? 'Token salvo no Gerenciador de Credenciais do Windows!'
+              : 'Token salvo com segurança em chave isolada local.'
+            : 'Token removido do cofre de credenciais.',
+          'success',
+        )
+      } catch (err) {
+        showToast(
+          err instanceof Error
+            ? `Falha ao salvar token no cofre: ${err.message}`
+            : 'Não foi possível salvar o token no cofre de credenciais.',
+          'warning',
+        )
+      }
+    },
+    [showToast],
+  )
 
   const latestStateRef = useRef<PersistedPortfolioState>(state)
   const saveTimerRef = useRef<number | null>(null)
@@ -378,7 +410,7 @@ export function App() {
       const summary = await syncAllMarketQuotes(
         state.root,
         state.usdBrlRate,
-        state.settings.brapiToken,
+        brapiToken,
       )
       setState((prev) => ({
         ...prev,
@@ -1205,8 +1237,11 @@ export function App() {
       <SettingsModal
         open={settingsOpen}
         settings={state.settings}
+        brapiToken={brapiToken}
+        isDesktopVault={isTauriRuntime()}
         onClose={() => setSettingsOpen(false)}
         onUpdateSettings={updateSettings}
+        onSaveApiToken={handleSaveApiToken}
         onExportBackup={handleExportBackup}
         onImportBackup={handleImportBackup}
         onRestoreSample={handleRestoreSample}
