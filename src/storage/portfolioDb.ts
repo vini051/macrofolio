@@ -514,7 +514,42 @@ function hasValidRootCandidate(candidate: unknown): boolean {
   return Boolean(sanitized && sanitized.type === 'category')
 }
 
+async function readFromTauriDiskFile(): Promise<unknown> {
+  if (!isTauriRuntime()) return null
+  try {
+    const { invoke } = await import('@tauri-apps/api/core')
+    const raw = await invoke<string | null>('load_portfolio_file')
+    if (!raw || typeof raw !== 'string') return null
+    return JSON.parse(raw)
+  } catch {
+    return null
+  }
+}
+
+async function writeToTauriDiskFile(state: PersistedPortfolioState): Promise<boolean> {
+  if (!isTauriRuntime()) return false
+  try {
+    const { invoke } = await import('@tauri-apps/api/core')
+    await invoke('save_portfolio_file', { payload: JSON.stringify(state, null, 2) })
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function clearTauriDiskFiles(): Promise<void> {
+  if (!isTauriRuntime()) return
+  try {
+    const { invoke } = await import('@tauri-apps/api/core')
+    await invoke('clear_portfolio_files')
+  } catch {
+    // Ignore disk cleanup errors
+  }
+}
+
 export async function clearPersistedStorage(): Promise<void> {
+  await clearTauriDiskFiles()
+
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.removeItem(FALLBACK_LS_KEY)
@@ -553,19 +588,50 @@ export async function clearPersistedStorage(): Promise<void> {
 }
 
 export async function loadPortfolioState(): Promise<PersistedPortfolioState> {
+  // 1) No Tauri desktop, prioriza o arquivo físico no disco (app_data_dir()/portfolio-data.json + .bak.json)
+  if (isTauriRuntime()) {
+    try {
+      const diskLoaded = await readFromTauriDiskFile()
+      if (hasValidRootCandidate(diskLoaded)) {
+        const sanitized = sanitizePersistedState(diskLoaded)
+        // Mantém espelho localStorage sincronizado em background sem bloquear abertura
+        try {
+          if (typeof localStorage !== 'undefined') {
+            localStorage.setItem(FALLBACK_LS_KEY, JSON.stringify(sanitized))
+          }
+        } catch {
+          // Ignore mirror errors
+        }
+        return sanitized
+      }
+    } catch {
+      // Fall through to IndexedDB / localStorage migration
+    }
+  }
+
+  // 2) Carrega do IndexedDB (e migra automaticamente para o arquivo físico no desktop)
   try {
     const idbLoaded = await readFromIndexedDB()
     if (hasValidRootCandidate(idbLoaded)) {
-      return sanitizePersistedState(idbLoaded)
+      const sanitized = sanitizePersistedState(idbLoaded)
+      if (isTauriRuntime()) {
+        await writeToTauriDiskFile(sanitized)
+      }
+      return sanitized
     }
   } catch {
     // Fall through to localStorage fallback
   }
 
+  // 3) Carrega do localStorage (e migra automaticamente para o arquivo físico no desktop)
   try {
     const lsLoaded = readFromLocalStorage()
     if (hasValidRootCandidate(lsLoaded)) {
-      return sanitizePersistedState(lsLoaded)
+      const sanitized = sanitizePersistedState(lsLoaded)
+      if (isTauriRuntime()) {
+        await writeToTauriDiskFile(sanitized)
+      }
+      return sanitized
     }
   } catch {
     // Fall through to safe default state
@@ -582,6 +648,10 @@ export async function loadPortfolioState(): Promise<PersistedPortfolioState> {
 
 export async function savePortfolioState(state: PersistedPortfolioState): Promise<void> {
   const safeState = sanitizePersistedState(state)
+
+  if (isTauriRuntime()) {
+    await writeToTauriDiskFile(safeState)
+  }
 
   try {
     await writeToIndexedDB(safeState)

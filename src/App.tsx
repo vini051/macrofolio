@@ -11,7 +11,7 @@ import {
   Scale,
   Wand2,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AllocationGraphView } from './components/AllocationGraphView'
 import { AllocationMapView } from './components/AllocationMapView'
 import { AllocationTreeView } from './components/AllocationTreeView'
@@ -129,12 +129,161 @@ export function App() {
     }
   }, [])
 
+  const latestStateRef = useRef<PersistedPortfolioState>(state)
+  const saveTimerRef = useRef<number | null>(null)
+  const hasPendingSaveRef = useRef<boolean>(false)
+  const skipNextAutoSaveRef = useRef<boolean>(true)
+
   useEffect(() => {
-    if (!hydrated) return
-    void savePortfolioState(state).catch(() => {
+    latestStateRef.current = state
+  }, [state])
+
+  const flushPendingSave = useCallback(() => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current)
+      saveTimerRef.current = null
+    }
+    if (!hasPendingSaveRef.current) return
+    hasPendingSaveRef.current = false
+    void savePortfolioState(latestStateRef.current).catch(() => {
       // Never propagate unhandled storage rejections to the UI thread
     })
+  }, [])
+
+  // Persistência automática com debounce de 1 segundo (arquivo físico + IndexedDB + localStorage)
+  useEffect(() => {
+    if (!hydrated) return
+    if (skipNextAutoSaveRef.current) {
+      skipNextAutoSaveRef.current = false
+      return
+    }
+
+    hasPendingSaveRef.current = true
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current)
+    }
+
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null
+      hasPendingSaveRef.current = false
+      void savePortfolioState(latestStateRef.current).catch(() => {
+        // Never propagate unhandled storage rejections to the UI thread
+      })
+    }, 1000)
+
+    return () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current)
+        saveTimerRef.current = null
+      }
+    }
   }, [state, hydrated])
+
+  // Garante gravação imediata caso a janela feche antes de completar o debounce de 1s
+  useEffect(() => {
+    const handleBeforeUnload = () => {
+      flushPendingSave()
+    }
+    window.addEventListener('beforeunload', handleBeforeUnload)
+    window.addEventListener('pagehide', handleBeforeUnload)
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload)
+      window.removeEventListener('pagehide', handleBeforeUnload)
+    }
+  }, [flushPendingSave])
+
+  // Recuperação suave de renderização GPU após Alt+Tab / retorno de foco no WebView2 (Windows)
+  useEffect(() => {
+    let outerRaf: number | null = null
+    let innerRaf: number | null = null
+
+    const triggerSoftRepaint = () => {
+      if (document.hidden) return
+      if (outerRaf !== null) window.cancelAnimationFrame(outerRaf)
+      if (innerRaf !== null) window.cancelAnimationFrame(innerRaf)
+
+      outerRaf = window.requestAnimationFrame(() => {
+        outerRaf = null
+        const rootEl = document.documentElement
+        const graphEl = document.getElementById('portfolio-graph-canvas')
+
+        // Nudge leve de camada GPU sem alterar layout, zoom ou pan do React Flow
+        rootEl.style.transform = 'translateZ(0)'
+        if (graphEl) {
+          graphEl.style.transform = 'translateZ(0)'
+        }
+        window.dispatchEvent(new Event('resize'))
+
+        innerRaf = window.requestAnimationFrame(() => {
+          innerRaf = null
+          rootEl.style.transform = ''
+          if (graphEl) {
+            graphEl.style.transform = ''
+          }
+        })
+      })
+    }
+
+    const handleVisibilityChange = () => {
+      if (!document.hidden) {
+        triggerSoftRepaint()
+      }
+    }
+
+    window.addEventListener('focus', triggerSoftRepaint)
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+    return () => {
+      window.removeEventListener('focus', triggerSoftRepaint)
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
+      if (outerRaf !== null) window.cancelAnimationFrame(outerRaf)
+      if (innerRaf !== null) window.cancelAnimationFrame(innerRaf)
+    }
+  }, [])
+
+  // Higiene de aplicativo desktop: bloqueia menu de contexto fora de campos editáveis e F5 acidental,
+  // mantendo Ctrl+Shift+R como atalho seguro para recarregamento visual da interface.
+  useEffect(() => {
+    const handleContextMenu = (event: MouseEvent) => {
+      const target = event.target
+      const isEditable =
+        target instanceof HTMLElement &&
+        Boolean(
+          target.closest(
+            'input, textarea, [contenteditable="true"], [contenteditable=""]',
+          ),
+        )
+      if (!isEditable) {
+        event.preventDefault()
+      }
+    }
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const key = event.key.toLowerCase()
+      const hasPrimaryMod = event.ctrlKey || event.metaKey
+
+      // Bloqueia F5 acidental (com ou sem modificadores)
+      if (key === 'f5') {
+        event.preventDefault()
+        return
+      }
+
+      // Bloqueia Ctrl+R acidental; permite Ctrl+Shift+R como recarregamento seguro com flush de estado
+      if (hasPrimaryMod && key === 'r') {
+        event.preventDefault()
+        if (event.shiftKey) {
+          flushPendingSave()
+          window.location.reload()
+        }
+      }
+    }
+
+    document.addEventListener('contextmenu', handleContextMenu)
+    window.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('contextmenu', handleContextMenu)
+      window.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [flushPendingSave])
 
   useEffect(() => {
     const rootEl = document.documentElement
