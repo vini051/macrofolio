@@ -1,0 +1,80 @@
+name: Release Windows (Tauri v2)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Tag da release (ex.: v1.0.1). Se vazio, usa a versão de src-tauri/tauri.conf.json com prefixo v.'
+        required: false
+        type: string
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows Installers
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: 'src-tauri -> target'
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri v2 Windows installers (NSIS & MSI)
+        run: npx tauri build
+
+      - name: Resolve release tag
+        id: release_meta
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag_name }}
+        run: |
+          if ($env:EVENT_NAME -eq 'push') {
+            $tag = $env:REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $tag = $env:INPUT_TAG.Trim()
+          } else {
+            $tauriConf = Get-Content -Raw -Path 'src-tauri/tauri.conf.json' | ConvertFrom-Json
+            $tag = "v$($tauriConf.version)"
+          }
+
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            Write-Error 'Não foi possível determinar a tag da release.'
+            exit 1
+          }
+
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag_name=$tag" -Encoding utf8NoBOM
+          Write-Host "Release tag definida: $tag"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release_meta.outputs.tag_name }}
+          name: MacroFolio ${{ steps.release_meta.outputs.tag_name }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/msi/*.msi

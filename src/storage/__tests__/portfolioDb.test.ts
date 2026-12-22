@@ -1,0 +1,162 @@
+import { afterEach, describe, expect, it } from 'vitest'
+import { DEFAULT_SETTINGS, DEFAULT_UI_STATE, DEFAULT_USD_BRL_RATE } from '../../data/seedPortfolio'
+import {
+  loadPortfolioState,
+  sanitizeGraphViewport,
+  sanitizePersistedState,
+  sanitizeSettings,
+  sanitizeUIState,
+} from '../portfolioDb'
+
+describe('portfolioDb hydration & sanitization resilience', () => {
+  const originalLocalStorage = globalThis.localStorage
+
+  afterEach(() => {
+    Object.defineProperty(globalThis, 'localStorage', {
+      value: originalLocalStorage,
+      configurable: true,
+      writable: true,
+    })
+  })
+
+  it('rejects NaN, Infinity, zero/out-of-range zoom, and extreme coordinates in graphViewport', () => {
+    expect(sanitizeGraphViewport({ x: 120, y: -45, zoom: 0.85 })).toEqual({
+      x: 120,
+      y: -45,
+      zoom: 0.85,
+    })
+    expect(sanitizeGraphViewport({ x: Number.NaN, y: 0, zoom: 1 })).toBeNull()
+    expect(sanitizeGraphViewport({ x: 0, y: Number.POSITIVE_INFINITY, zoom: 1 })).toBeNull()
+    expect(sanitizeGraphViewport({ x: 0, y: 0, zoom: Number.NaN })).toBeNull()
+    expect(sanitizeGraphViewport({ x: 0, y: 0, zoom: 0 })).toBeNull()
+    expect(sanitizeGraphViewport({ x: 0, y: 0, zoom: 5 })).toBeNull()
+    expect(sanitizeGraphViewport({ x: 500_000, y: 0, zoom: 1 })).toBeNull()
+    expect(sanitizeGraphViewport('corrupted')).toBeNull()
+  })
+
+  it('sanitizes invalid settings and UI state back to safe defaults', () => {
+    expect(
+      sanitizeSettings({
+        targetLockMode: 'broken',
+        onTargetTolerancePct: Number.NaN,
+        sweepLeftoverCash: 'yes',
+        brapiToken: 123,
+        theme: 'sepia',
+      }),
+    ).toEqual(DEFAULT_SETTINGS)
+
+    expect(
+      sanitizeUIState({
+        activeTab: 'nonexistent',
+        graphOrientation: 'diagonal',
+        showMiniMap: 'invalid',
+        graphViewport: { x: Number.NaN, y: 10, zoom: 0 },
+      }),
+    ).toEqual(DEFAULT_UI_STATE)
+  })
+
+  it('sanitizes NaN numbers, malformed nodes, invalid usdBrlRate, and circular trees safely', () => {
+    const cyclicRoot: Record<string, unknown> = {
+      id: 'root',
+      type: 'category',
+      name: 'Patrimônio Total',
+      targetPctLocal: Number.NaN,
+      children: [],
+    }
+    ;(cyclicRoot.children as unknown[]).push(
+      cyclicRoot,
+      null,
+      {
+        id: 'asset-1',
+        type: 'asset',
+        name: 'Ativo Teste',
+        ticker: 'TEST3',
+        market: 'INVALID',
+        currency: 'BRL',
+        quantity: Number.NaN,
+        currentPrice: -50,
+        targetPctLocal: Number.POSITIVE_INFINITY,
+        allowFractional: 'no',
+        priceSource: 'broken',
+      },
+    )
+
+    const result = sanitizePersistedState({
+      root: cyclicRoot,
+      usdBrlRate: Number.NaN,
+      settings: { onTargetTolerancePct: -10, theme: 'light' },
+      uiState: { graphViewport: { x: 0, y: 0, zoom: Number.NaN } },
+      history: [
+        null,
+        {
+          id: 'h1',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          usdBrlRate: 0,
+          requestedBRL: Number.NaN,
+          investedBRL: 100,
+          leftoverBRL: -5,
+          items: [
+            {
+              nodeId: 'asset-1',
+              ticker: 'TEST3',
+              name: 'Ativo Teste',
+              quantityBought: Number.NaN,
+              unitPriceOriginal: 10,
+              currency: 'BRL',
+              costBRL: Number.POSITIVE_INFINITY,
+            },
+          ],
+        },
+      ],
+    })
+
+    expect(result.usdBrlRate).toBe(DEFAULT_USD_BRL_RATE)
+    expect(result.settings.theme).toBe('light')
+    expect(result.settings.onTargetTolerancePct).toBe(DEFAULT_SETTINGS.onTargetTolerancePct)
+    expect(result.uiState.graphViewport).toBeNull()
+    expect(result.root.children).toHaveLength(1)
+
+    const asset = result.root.children[0]
+    expect(asset.type).toBe('asset')
+    if (asset.type === 'asset') {
+      expect(asset.quantity).toBe(0)
+      expect(asset.currentPrice).toBe(0)
+      expect(asset.targetPctLocal).toBe(0)
+      expect(asset.market).toBe('B3')
+      expect(asset.allowFractional).toBe(false)
+    }
+
+    expect(result.history).toHaveLength(1)
+    expect(result.history[0].usdBrlRate).toBe(DEFAULT_USD_BRL_RATE)
+    expect(result.history[0].requestedBRL).toBe(0)
+    expect(result.history[0].leftoverBRL).toBe(0)
+    expect(result.history[0].items[0].quantityBought).toBe(0)
+    expect(result.history[0].items[0].costBRL).toBe(0)
+  })
+
+  it('recovers gracefully when localStorage contains corrupted JSON', async () => {
+    const store = new Map<string, string>([
+      ['macrofolio_primary_state_v2', '{not-valid-json:::'],
+    ])
+    Object.defineProperty(globalThis, 'localStorage', {
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, v)
+        },
+        removeItem: (k: string) => {
+          store.delete(k)
+        },
+      },
+      configurable: true,
+      writable: true,
+    })
+
+    const state = await loadPortfolioState()
+    expect(state.version).toBe(2)
+    expect(state.root.type).toBe('category')
+    expect(state.root.children.length).toBeGreaterThan(0)
+    expect(Number.isFinite(state.usdBrlRate)).toBe(true)
+    expect(state.uiState.graphViewport).toBeNull()
+  })
+})
