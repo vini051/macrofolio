@@ -1,7 +1,10 @@
 import { collectAllAssets } from '../engine/treeEngine'
+import { isTauriRuntime } from '../storage/portfolioDb'
 import type { AssetNode, CategoryNode, PortfolioNode } from '../types/portfolio'
 
-const FETCH_TIMEOUT_MS = 8500
+const FETCH_TIMEOUT_MS = 9000
+const BRAPI_REQUEST_DELAY_MS = 200
+const YAHOO_REQUEST_DELAY_MS = 120
 
 const CRYPTO_COINGECKO_IDS: Record<string, string> = {
   BTC: 'bitcoin',
@@ -22,6 +25,20 @@ const CRYPTO_COINGECKO_IDS: Record<string, string> = {
   SUI: 'sui',
   ARB: 'arbitrum',
   OP: 'optimism',
+}
+
+export interface MarketFetchOptions {
+  /** Custom JSON fetcher (used in unit tests) */
+  fetcher?: <T>(url: string, timeoutMs?: number) => Promise<T>
+  /** Delay between sequential brapi.dev calls in ms (default 200ms) */
+  brapiDelayMs?: number
+  /** Delay between sequential Yahoo Finance calls in ms (default 120ms) */
+  yahooDelayMs?: number
+}
+
+function sleep(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
 /**
@@ -65,7 +82,21 @@ export function resolveMarketSymbols(
   return { yahooSymbol, brapiTicker: yahooSymbol, cryptoBase: yahooSymbol }
 }
 
-async function fetchJsonWithTimeout<T>(url: string, timeoutMs = FETCH_TIMEOUT_MS): Promise<T> {
+/**
+ * Fetches JSON via native Rust `reqwest` command (`fetch_url_text`) when running
+ * inside Tauri desktop (bypassing WebView2 CORS completely), falling back to
+ * `window.fetch()` in standard web browsers.
+ */
+export async function fetchJsonWithTimeout<T>(
+  url: string,
+  timeoutMs = FETCH_TIMEOUT_MS,
+): Promise<T> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import('@tauri-apps/api/core')
+    const rawText = await invoke<string>('fetch_url_text', { url, timeoutMs })
+    return JSON.parse(rawText) as T
+  }
+
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
@@ -90,12 +121,50 @@ export interface FxFetchResult {
   error?: string
 }
 
+async function fetchYahooChartPrice(
+  yahooSymbol: string,
+  fetcher: <T>(url: string, timeoutMs?: number) => Promise<T>,
+): Promise<number | null> {
+  const urls = [
+    `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
+      yahooSymbol,
+    )}?interval=1d&range=1d`,
+    `https://query2.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
+      yahooSymbol,
+    )}?interval=1d&range=1d`,
+  ]
+  for (const url of urls) {
+    try {
+      const data = await fetcher<{
+        chart?: {
+          result?: Array<{
+            meta?: { regularMarketPrice?: number; previousClose?: number }
+          }>
+        }
+      }>(url, 8000)
+      const meta = data?.chart?.result?.[0]?.meta
+      const price = meta?.regularMarketPrice ?? meta?.previousClose
+      if (typeof price === 'number' && Number.isFinite(price) && price > 0) {
+        return price
+      }
+    } catch {
+      // Try secondary Yahoo host
+    }
+  }
+  return null
+}
+
 /**
- * Fetches live USD/BRL rate from AwesomeAPI (free, no key) with ExchangeRate-API fallback.
+ * Fetches live USD/BRL rate from AwesomeAPI (free, no key) with ExchangeRate-API
+ * and Yahoo Finance (`USDBRL=X`) fallbacks.
  */
-export async function fetchUsdBrlRate(): Promise<FxFetchResult> {
+export async function fetchUsdBrlRate(
+  options?: Pick<MarketFetchOptions, 'fetcher'>,
+): Promise<FxFetchResult> {
+  const fetcher = options?.fetcher ?? fetchJsonWithTimeout
+
   try {
-    const data = await fetchJsonWithTimeout<{
+    const data = await fetcher<{
       USDBRL?: { bid?: string; ask?: string }
     }>('https://economia.awesomeapi.com.br/json/last/USD-BRL')
     const raw = data?.USDBRL?.bid ?? data?.USDBRL?.ask
@@ -108,7 +177,7 @@ export async function fetchUsdBrlRate(): Promise<FxFetchResult> {
   }
 
   try {
-    const data = await fetchJsonWithTimeout<{ rates?: { BRL?: number } }>(
+    const data = await fetcher<{ rates?: { BRL?: number } }>(
       'https://open.er-api.com/v6/latest/USD',
     )
     const rate = data?.rates?.BRL
@@ -116,7 +185,12 @@ export async function fetchUsdBrlRate(): Promise<FxFetchResult> {
       return { rate, provider: 'ExchangeRate-API' }
     }
   } catch {
-    // Fall through
+    // Try Yahoo Finance FX fallback
+  }
+
+  const yfFx = await fetchYahooChartPrice('USDBRL=X', fetcher)
+  if (yfFx !== null) {
+    return { rate: yfFx, provider: 'Yahoo Finance' }
   }
 
   return {
@@ -133,6 +207,8 @@ interface QuoteUpdate {
 
 async function fetchCryptoQuotes(
   assets: AssetNode[],
+  fetcher: <T>(url: string, timeoutMs?: number) => Promise<T>,
+  yahooDelayMs: number,
 ): Promise<Map<string, QuoteUpdate>> {
   const results = new Map<string, QuoteUpdate>()
   if (assets.length === 0) return results
@@ -147,9 +223,7 @@ async function fetchCryptoQuotes(
   if (cgIds.size > 0) {
     try {
       const idsParam = Array.from(cgIds).join(',')
-      const data = await fetchJsonWithTimeout<
-        Record<string, { usd?: number; brl?: number }>
-      >(
+      const data = await fetcher<Record<string, { usd?: number; brl?: number }>>(
         `https://api.coingecko.com/api/v3/simple/price?ids=${encodeURIComponent(
           idsParam,
         )}&vs_currencies=usd,brl`,
@@ -165,127 +239,141 @@ async function fetchCryptoQuotes(
         }
       }
     } catch {
-      // Fallback per-ticker to Binance
+      // Fallback per-ticker to Binance / Yahoo Finance
     }
   }
 
   const missing = assets.filter((a) => !results.has(a.id))
-  await Promise.all(
-    missing.map(async (asset) => {
-      const { cryptoBase } = resolveMarketSymbols(asset)
-      const symbol = `${cryptoBase}${asset.currency === 'BRL' ? 'BRL' : 'USDT'}`
-      try {
-        const data = await fetchJsonWithTimeout<{ price?: string }>(
-          `https://api.binance.com/api/v3/ticker/price?symbol=${encodeURIComponent(symbol)}`,
-        )
-        const price = data?.price ? Number(data.price) : NaN
-        if (Number.isFinite(price) && price > 0) {
-          results.set(asset.id, { price, provider: 'Binance' })
-          return
-        }
-      } catch {
-        // Record graceful error
+  for (let i = 0; i < missing.length; i++) {
+    const asset = missing[i]
+    if (i > 0 && yahooDelayMs > 0) {
+      await sleep(yahooDelayMs)
+    }
+
+    const { cryptoBase, yahooSymbol } = resolveMarketSymbols(asset)
+    const symbol = `${cryptoBase}${asset.currency === 'BRL' ? 'BRL' : 'USDT'}`
+    try {
+      const data = await fetcher<{ price?: string }>(
+        `https://api.binance.com/api/v3/ticker/price?symbol=${encodeURIComponent(symbol)}`,
+      )
+      const price = data?.price ? Number(data.price) : NaN
+      if (Number.isFinite(price) && price > 0) {
+        results.set(asset.id, { price, provider: 'Binance' })
+        continue
       }
-      results.set(asset.id, {
-        error: 'Cotação cripto indisponível no momento (edite manualmente se desejar).',
-      })
-    }),
-  )
+    } catch {
+      // Fallback to Yahoo Finance crypto pair (e.g. BTC-USD)
+    }
+
+    const yfPrice = await fetchYahooChartPrice(yahooSymbol, fetcher)
+    if (yfPrice !== null) {
+      results.set(asset.id, { price: yfPrice, provider: 'Yahoo Finance' })
+      continue
+    }
+
+    results.set(asset.id, {
+      error: 'Cotação cripto indisponível no momento (edite manualmente se desejar).',
+    })
+  }
 
   return results
 }
 
-async function fetchYahooChartPrice(yahooSymbol: string): Promise<number | null> {
-  const urls = [
-    `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
-      yahooSymbol,
-    )}?interval=1d&range=1d`,
-    `https://query2.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
-      yahooSymbol,
-    )}?interval=1d&range=1d`,
-  ]
-  for (const url of urls) {
-    try {
-      const data = await fetchJsonWithTimeout<{
-        chart?: {
-          result?: Array<{
-            meta?: { regularMarketPrice?: number; previousClose?: number }
-          }>
-        }
-      }>(url, 6000)
-      const meta = data?.chart?.result?.[0]?.meta
-      const price = meta?.regularMarketPrice ?? meta?.previousClose
-      if (typeof price === 'number' && Number.isFinite(price) && price > 0) {
-        return price
-      }
-    } catch {
-      // Try next host
-    }
-  }
-  return null
-}
-
+/**
+ * Fetches B3 quotes sequentially with pacing (default 200ms) to avoid brapi.dev
+ * HTTP 429 burst rate limits, automatically falling back to Yahoo Finance (.SA)
+ * whenever brapi.dev fails, hits quota/429, or lacks a token.
+ */
 async function fetchB3Quotes(
   assets: AssetNode[],
-  brapiToken?: string,
+  brapiToken: string | undefined,
+  fetcher: <T>(url: string, timeoutMs?: number) => Promise<T>,
+  brapiDelayMs: number,
+  yahooDelayMs: number,
 ): Promise<Map<string, QuoteUpdate>> {
   const results = new Map<string, QuoteUpdate>()
   if (assets.length === 0) return results
 
-  await Promise.all(
-    assets.map(async (asset) => {
-      const { brapiTicker, yahooSymbol } = resolveMarketSymbols(asset)
-      const tokenParam = brapiToken?.trim()
-        ? `?token=${encodeURIComponent(brapiToken.trim())}`
-        : ''
+  const trimmedToken = brapiToken?.trim() || ''
+  const tokenParam = trimmedToken ? `?token=${encodeURIComponent(trimmedToken)}` : ''
+  let brapiRateLimited = false
 
+  for (let i = 0; i < assets.length; i++) {
+    const asset = assets[i]
+    if (i > 0) {
+      await sleep(brapiRateLimited ? yahooDelayMs : brapiDelayMs)
+    }
+
+    const { brapiTicker, yahooSymbol } = resolveMarketSymbols(asset)
+
+    if (!brapiRateLimited) {
       try {
-        const data = await fetchJsonWithTimeout<{
+        const data = await fetcher<{
           results?: Array<{ regularMarketPrice?: number }>
         }>(`https://brapi.dev/api/quote/${encodeURIComponent(brapiTicker)}${tokenParam}`)
         const price = data?.results?.[0]?.regularMarketPrice
         if (typeof price === 'number' && Number.isFinite(price) && price > 0) {
           results.set(asset.id, { price, provider: 'brapi.dev' })
-          return
+          continue
         }
-      } catch {
-        // Fallback to Yahoo Finance
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (msg.includes('429')) {
+          brapiRateLimited = true
+        }
+        // Automatic fallback to Yahoo Finance (.SA)
       }
+    }
 
-      const yfPrice = await fetchYahooChartPrice(yahooSymbol)
-      if (yfPrice !== null) {
-        results.set(asset.id, { price: yfPrice, provider: 'Yahoo Finance' })
-        return
-      }
+    const yfPrice = await fetchYahooChartPrice(yahooSymbol, fetcher)
+    if (yfPrice !== null) {
+      results.set(asset.id, { price: yfPrice, provider: 'Yahoo Finance' })
+      continue
+    }
 
-      results.set(asset.id, {
-        error: brapiToken?.trim()
-          ? `Ticker ${yahooSymbol} indisponível ou token inválido. Use fallback manual.`
-          : 'brapi.dev exige token gratuito para este ticker fora da lista livre. Configure em Ajustes ou edite o preço manualmente.',
-      })
-    }),
-  )
+    results.set(asset.id, {
+      error: isTauriRuntime()
+        ? `Não foi possível obter cotação para ${yahooSymbol} (brapi.dev e Yahoo Finance indisponíveis).`
+        : trimmedToken
+          ? `Ticker ${yahooSymbol} indisponível ou bloqueado por CORS no navegador.`
+          : 'brapi.dev atingiu limite ou exige token; fallback Yahoo Finance bloqueado por CORS no navegador.',
+    })
+  }
 
   return results
 }
 
-async function fetchUsQuotes(assets: AssetNode[]): Promise<Map<string, QuoteUpdate>> {
+/**
+ * Fetches US (NYSE/NASDAQ) and International/London LSE (.L) quotes via Yahoo Finance
+ * chart endpoint (`meta.regularMarketPrice`), paced sequentially to avoid burst limits.
+ */
+async function fetchUsQuotes(
+  assets: AssetNode[],
+  fetcher: <T>(url: string, timeoutMs?: number) => Promise<T>,
+  yahooDelayMs: number,
+): Promise<Map<string, QuoteUpdate>> {
   const results = new Map<string, QuoteUpdate>()
   if (assets.length === 0) return results
 
-  await Promise.all(
-    assets.map(async (asset) => {
-      const { yahooSymbol } = resolveMarketSymbols(asset)
-      const yfPrice = await fetchYahooChartPrice(yahooSymbol)
-      if (yfPrice !== null) {
-        results.set(asset.id, { price: yfPrice, provider: 'Yahoo Finance' })
-        return
-      }
-      results.set(asset.id, {
-        error: `Cotação ${yahooSymbol} indisponível no navegador (CORS). Edite manualmente ou atualize no app Windows Tauri.`,
-      })
-    }),
-  )
+  for (let i = 0; i < assets.length; i++) {
+    const asset = assets[i]
+    if (i > 0 && yahooDelayMs > 0) {
+      await sleep(yahooDelayMs)
+    }
+
+    const { yahooSymbol } = resolveMarketSymbols(asset)
+    const yfPrice = await fetchYahooChartPrice(yahooSymbol, fetcher)
+    if (yfPrice !== null) {
+      results.set(asset.id, { price: yfPrice, provider: 'Yahoo Finance' })
+      continue
+    }
+
+    results.set(asset.id, {
+      error: isTauriRuntime()
+        ? `Cotação ${yahooSymbol} indisponível no Yahoo Finance no momento. Verifique o ticker API ou tente novamente.`
+        : `Cotação ${yahooSymbol} indisponível no navegador (CORS). Edite manualmente ou atualize no app Windows Tauri.`,
+    })
+  }
 
   return results
 }
@@ -305,17 +393,22 @@ export async function syncAllMarketQuotes(
   root: CategoryNode,
   currentUsdBrlRate: number,
   brapiToken?: string,
+  options?: MarketFetchOptions,
 ): Promise<MarketSyncSummary> {
+  const fetcher = options?.fetcher ?? fetchJsonWithTimeout
+  const brapiDelayMs = options?.brapiDelayMs ?? BRAPI_REQUEST_DELAY_MS
+  const yahooDelayMs = options?.yahooDelayMs ?? YAHOO_REQUEST_DELAY_MS
+
   const assets = collectAllAssets(root)
   const b3Assets = assets.filter((a) => a.market === 'B3')
   const usAssets = assets.filter((a) => a.market === 'US')
   const cryptoAssets = assets.filter((a) => a.market === 'CRYPTO')
 
   const [fxResult, b3Map, usMap, cryptoMap] = await Promise.all([
-    fetchUsdBrlRate(),
-    fetchB3Quotes(b3Assets, brapiToken),
-    fetchUsQuotes(usAssets),
-    fetchCryptoQuotes(cryptoAssets),
+    fetchUsdBrlRate({ fetcher }),
+    fetchB3Quotes(b3Assets, brapiToken, fetcher, brapiDelayMs, yahooDelayMs),
+    fetchUsQuotes(usAssets, fetcher, yahooDelayMs),
+    fetchCryptoQuotes(cryptoAssets, fetcher, yahooDelayMs),
   ])
 
   const combined = new Map<string, QuoteUpdate>([
@@ -331,14 +424,16 @@ export async function syncAllMarketQuotes(
   function applyUpdates(node: PortfolioNode): PortfolioNode {
     if (node.type === 'asset') {
       const upd = combined.get(node.id)
-      if (upd?.price && upd.price > 0) {
+      if (upd?.price && Number.isFinite(upd.price) && upd.price > 0) {
         updatedCount += 1
+        const { priceError: _clearedError, ...cleanNode } = node
         return {
-          ...node,
-          currentPrice: Number(upd.price.toFixed(node.market === 'CRYPTO' && upd.price < 10 ? 4 : 2)),
+          ...cleanNode,
+          currentPrice: Number(
+            upd.price.toFixed(node.market === 'CRYPTO' && upd.price < 10 ? 4 : 2),
+          ),
           priceSource: 'api',
           priceUpdatedAt: syncedAt,
-          priceError: undefined,
         }
       }
       if (upd?.error) {

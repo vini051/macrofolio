@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, Once};
+use std::sync::{Mutex, Once, OnceLock};
 use std::time::Duration;
 use tauri::{LogicalSize, Manager, Monitor, PhysicalSize, WindowEvent};
 
@@ -11,10 +11,23 @@ static EXITING: AtomicBool = AtomicBool::new(false);
 static FRONTEND_READY: AtomicBool = AtomicBool::new(false);
 static WATCHDOG_RELOADED: AtomicBool = AtomicBool::new(false);
 static FILE_IO_LOCK: Mutex<()> = Mutex::new(());
+static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
 const PORTFOLIO_DATA_FILE: &str = "portfolio-data.json";
 const PORTFOLIO_BACKUP_FILE: &str = "portfolio-data.bak.json";
 const PORTFOLIO_TMP_FILE: &str = "portfolio-data.json.tmp";
+
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+const ALLOWED_QUOTE_HOSTS: &[&str] = &[
+    "query1.finance.yahoo.com",
+    "query2.finance.yahoo.com",
+    "brapi.dev",
+    "economia.awesomeapi.com.br",
+    "open.er-api.com",
+    "api.coingecko.com",
+    "api.binance.com",
+];
 
 /// Configura os argumentos do Chromium/WebView2 antes de inicializar o Tauri Builder.
 /// - Elimina tela preta por oclusão nativa, falha de MPO/DirectComposition e cache de shader GPU corrompido.
@@ -89,6 +102,61 @@ fn write_atomic_file(target: &Path, tmp: &Path, payload: &str) -> Result<(), Str
 #[tauri::command]
 fn frontend_ready() {
     FRONTEND_READY.store(true, Ordering::SeqCst);
+}
+
+fn get_http_client() -> &'static reqwest::Client {
+    HTTP_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(BROWSER_USER_AGENT)
+            .connect_timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(12))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// Executa requisição HTTP GET nativa pelo sistema operacional (sem bloqueio de CORS do WebView2)
+/// para provedores confiáveis de cotações (Yahoo Finance, brapi.dev, CoinGecko, Binance, câmbio).
+#[tauri::command]
+async fn fetch_url_text(url: String, timeout_ms: Option<u64>) -> Result<String, String> {
+    let parsed = reqwest::Url::parse(&url).map_err(|e| format!("URL inválida: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("Apenas URLs HTTPS são permitidas para busca de cotações.".to_string());
+    }
+
+    let host = parsed
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
+        .ok_or_else(|| "URL sem host válido.".to_string())?;
+
+    if !ALLOWED_QUOTE_HOSTS.iter().any(|allowed| *allowed == host) {
+        return Err(format!(
+            "Host não autorizado para consulta de cotações: {host}"
+        ));
+    }
+
+    let timeout = Duration::from_millis(timeout_ms.unwrap_or(10_000).clamp(1_000, 30_000));
+    let response = get_http_client()
+        .get(parsed)
+        .timeout(timeout)
+        .header(reqwest::header::ACCEPT, "application/json, text/plain, */*")
+        .header(
+            reqwest::header::ACCEPT_LANGUAGE,
+            "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+        )
+        .send()
+        .await
+        .map_err(|e| format!("Erro de rede ao consultar {host}: {e}"))?;
+
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {}", status.as_u16()));
+    }
+
+    response
+        .text()
+        .await
+        .map_err(|e| format!("Erro ao ler resposta de {host}: {e}"))
 }
 
 /// Carrega o estado da carteira do disco (`app_data_dir()/portfolio-data.json`),
@@ -330,6 +398,7 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .invoke_handler(tauri::generate_handler![
             frontend_ready,
+            fetch_url_text,
             load_portfolio_file,
             save_portfolio_file,
             clear_portfolio_files
