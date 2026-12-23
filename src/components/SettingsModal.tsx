@@ -170,7 +170,7 @@ export function SettingsModal({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-1 items-end gap-3 sm:grid-cols-2">
             <div>
               <label className="mb-1 block text-xs font-semibold text-[var(--text-primary)]">
                 Margem &ldquo;Na Meta&rdquo; (± %)
@@ -187,23 +187,21 @@ export function SettingsModal({
                     onUpdateSettings({ onTargetTolerancePct: v })
                   }
                 }}
-                className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-3 py-2 font-mono text-sm text-[var(--text-primary)] outline-none focus:border-emerald-500 tabular-nums"
+                className="h-10 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-3 font-mono text-sm text-[var(--text-primary)] outline-none focus:border-emerald-500 tabular-nums"
               />
             </div>
 
-            <div className="flex items-end pb-1">
-              <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
-                <input
-                  type="checkbox"
-                  checked={settings.sweepLeftoverCash}
-                  onChange={(e) =>
-                    onUpdateSettings({ sweepLeftoverCash: e.target.checked })
-                  }
-                  className="h-4 w-4 rounded accent-emerald-600"
-                />
-                <span>Aproveitar troco em cotas inteiras</span>
-              </label>
-            </div>
+            <label className="flex h-10 w-full cursor-pointer items-center gap-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 text-xs text-[var(--text-secondary)] transition hover:border-[var(--border-strong)]">
+              <input
+                type="checkbox"
+                checked={settings.sweepLeftoverCash}
+                onChange={(e) =>
+                  onUpdateSettings({ sweepLeftoverCash: e.target.checked })
+                }
+                className="h-4 w-4 shrink-0 rounded accent-emerald-600"
+              />
+              <span className="leading-none">Aproveitar troco em cotas inteiras</span>
+            </label>
           </div>
 
           {/* Secure Vault API Token */}
