@@ -104,3 +104,9 @@ body {
   --xy-background-color-default: #090d16;
   --xy-minimap-background-color-default: #11161f;
 }
+
+/* Oculta botão nativo de revelar/limpar senha do Microsoft Edge / WebView2 */
+input[type="password"]::-ms-reveal,
+input[type="password"]::-ms-clear {
+  display: none;
+}

@@ -300,7 +300,7 @@ export function SettingsModal({
                 onClick={handleExport}
                 className="flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] transition hover:border-emerald-500/45 hover:bg-[var(--bg-surface-hover)] disabled:opacity-60"
               >
-                <Download className="h-3.5 w-3.5 text-emerald-500" />
+                <Upload className="h-3.5 w-3.5 text-emerald-500" />
                 <span>
                   {busyAction === 'export' ? 'Salvando...' : 'Exportar Carteira (.json)'}
                 </span>
@@ -312,7 +312,7 @@ export function SettingsModal({
                 onClick={handleImport}
                 className="flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] transition hover:border-sky-500/45 hover:bg-[var(--bg-surface-hover)] disabled:opacity-60"
               >
-                <Upload className="h-3.5 w-3.5 text-sky-400" />
+                <Download className="h-3.5 w-3.5 text-sky-400" />
                 <span>
                   {busyAction === 'import' ? 'Importando...' : 'Importar Carteira (.json)'}
                 </span>
