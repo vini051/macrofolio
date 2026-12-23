@@ -792,7 +792,7 @@ export function App() {
       />
 
       <main
-        className={`mx-auto flex w-full max-w-[1600px] flex-1 flex-col px-4 sm:px-5 ${
+        className={`mx-auto flex w-full max-w-[2400px] flex-1 flex-col px-4 sm:px-6 ${
           activeSection === 'portfolio' && activeTab === 'graph'
             ? 'gap-2.5 py-2.5'
             : 'gap-4 py-4'

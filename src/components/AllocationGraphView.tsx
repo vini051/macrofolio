@@ -652,7 +652,7 @@ function AllocationGraphCanvas(props: AllocationGraphViewProps) {
   }
 
   const handleExplicitCenter = () => {
-    fitView({ padding: 0.16, duration: 280 })
+    fitView({ padding: 0.08, duration: 280 })
     window.setTimeout(() => {
       try {
         emitSafeViewport(getViewport())
@@ -685,7 +685,7 @@ function AllocationGraphCanvas(props: AllocationGraphViewProps) {
             elementsSelectable={true}
             defaultViewport={safeSavedViewport ?? undefined}
             fitView={!safeSavedViewport}
-            fitViewOptions={{ padding: 0.16 }}
+            fitViewOptions={{ padding: 0.08 }}
             onMoveEnd={(_, viewport) => emitSafeViewport(viewport)}
             minZoom={MIN_GRAPH_ZOOM}
             maxZoom={MAX_GRAPH_ZOOM}
@@ -762,7 +762,7 @@ function AllocationGraphCanvas(props: AllocationGraphViewProps) {
                     orientation === 'horizontal' ? 'vertical' : 'horizontal',
                   )
                   window.setTimeout(() => {
-                    fitView({ padding: 0.16, duration: 260 })
+                    fitView({ padding: 0.08, duration: 260 })
                     window.setTimeout(() => {
                       try {
                         emitSafeViewport(getViewport())
