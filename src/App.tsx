@@ -734,7 +734,7 @@ export function App() {
               className="flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] transition hover:border-emerald-500/45 hover:bg-[var(--bg-surface-hover)]"
             >
               <FolderPlus className="h-3.5 w-3.5 text-emerald-500" />
-              <span>+ Categoria Macro</span>
+              <span>Grupo</span>
             </button>
 
             <button
@@ -744,7 +744,7 @@ export function App() {
               className="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-emerald-500"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>+ Novo Ativo</span>
+              <span>Ativo</span>
             </button>
           </>
         )}
