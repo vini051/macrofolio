@@ -1,14 +1,19 @@
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
 use std::time::Duration;
-use tauri::{LogicalSize, Manager, Monitor, PhysicalSize, WindowEvent};
+use tauri::window::Color;
+use tauri::{
+    LogicalSize, Manager, Monitor, PhysicalSize, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
 
 static WEBVIEW2_ENV_INIT: Once = Once::new();
+static WEBVIEW2_ARGS: OnceLock<String> = OnceLock::new();
 static EXITING: AtomicBool = AtomicBool::new(false);
 static FRONTEND_READY: AtomicBool = AtomicBool::new(false);
+static WINDOW_SHOWN: AtomicBool = AtomicBool::new(false);
 static WATCHDOG_RELOADED: AtomicBool = AtomicBool::new(false);
 static FILE_IO_LOCK: Mutex<()> = Mutex::new(());
 static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
@@ -40,7 +45,7 @@ const ALLOWED_QUOTE_HOSTS: &[&str] = &[
 pub fn configure_webview2_env() {
     WEBVIEW2_ENV_INIT.call_once(|| {
         let mut args = vec![
-            "--disable-features=CalculateNativeWinOcclusion,msWebOOUI",
+            "--disable-features=CalculateNativeWinOcclusion,msWebOOUI,msPdfOOUI,msSmartScreenProtection",
             "--disable-gpu-shader-disk-cache",
             "--use-angle=d3d11",
             "--disable-session-crashed-bubble",
@@ -64,8 +69,62 @@ pub fn configure_webview2_env() {
             .collect();
 
         args.extend(extra_flags);
-        std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", args.join(" "));
+        let joined = args.join(" ");
+        let _ = WEBVIEW2_ARGS.set(joined.clone());
+        std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", joined);
     });
+}
+
+fn resolved_webview2_args() -> &'static str {
+    configure_webview2_env();
+    WEBVIEW2_ARGS.get().map(String::as_str).unwrap_or(
+        "--disable-features=CalculateNativeWinOcclusion,msWebOOUI --disable-gpu-shader-disk-cache --use-angle=d3d11",
+    )
+}
+
+/// Resolve o diretório de dados do WebView2 isolando estritamente `dev` e `release`:
+/// - `dev` (`debug_assertions`): `%LOCALAPPDATA%\MacroFolio-Dev` (WebView2 cria `EBWebView` interno)
+/// - `release`: `app_local_data_dir()` (`%LOCALAPPDATA%\com.macrofolio.desktop`, preservando dados da v1.0.2)
+fn resolve_webview_data_dir(app: &tauri::App) -> Option<PathBuf> {
+    if cfg!(debug_assertions) {
+        app.path()
+            .local_data_dir()
+            .ok()
+            .map(|dir| dir.join("MacroFolio-Dev"))
+    } else {
+        app.path().app_local_data_dir().ok().or_else(|| {
+            app.path()
+                .local_data_dir()
+                .ok()
+                .map(|dir| dir.join("MacroFolio"))
+        })
+    }
+}
+
+/// Remove arquivos de lock órfãos deixados por processos `msedgewebview2.exe` encerrados abruptamente,
+/// antes de instanciar o WebView2 (executado somente após a validação do `single-instance`).
+fn purge_stale_webview_locks(data_dir: &Path) {
+    const LOCK_FILES: &[&str] = &[
+        "lockfile",
+        "SingletonLock",
+        "SingletonCookie",
+        "SingletonSocket",
+    ];
+
+    let candidate_dirs = [
+        data_dir.to_path_buf(),
+        data_dir.join("EBWebView"),
+        data_dir.join("EBWebView").join("Default"),
+    ];
+
+    for dir in candidate_dirs {
+        for name in LOCK_FILES {
+            let path = dir.join(name);
+            if path.exists() {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
 }
 
 /// Lê e valida que o arquivo existe, não está vazio e contém JSON estruturalmente válido.
@@ -101,10 +160,22 @@ fn write_atomic_file(target: &Path, tmp: &Path, payload: &str) -> Result<(), Str
     Ok(())
 }
 
-/// Sinaliza ao backend Rust que o React montou com sucesso, desarmando o watchdog de boot de 5s.
+/// Exibe e foca a janela principal assim que o frontend concluir o primeiro frame pintado,
+/// eliminando qualquer flash preto (`#000000`) durante a subida do WebView2.
 #[tauri::command]
-fn frontend_ready() {
+fn show_main_window(window: tauri::WebviewWindow) {
     FRONTEND_READY.store(true, Ordering::SeqCst);
+    WINDOW_SHOWN.store(true, Ordering::SeqCst);
+    ensure_safe_window_bounds(&window, true);
+}
+
+/// Sinaliza ao backend Rust que o React montou com sucesso, desarmando o watchdog de boot.
+#[tauri::command]
+fn frontend_ready(window: tauri::WebviewWindow) {
+    FRONTEND_READY.store(true, Ordering::SeqCst);
+    if !WINDOW_SHOWN.swap(true, Ordering::SeqCst) {
+        ensure_safe_window_bounds(&window, true);
+    }
 }
 
 fn get_http_client() -> &'static reqwest::Client {
@@ -319,11 +390,9 @@ fn is_window_within_monitor(
         && overlap_y >= min_visible_px
 }
 
-/// Garante que a janela principal abra visível, desminimizada, focada e dentro
-/// dos limites seguros de um monitor conectado. Caso esteja fora dos limites
-/// (ex.: `x < -10000`, `y < -10000` ou tamanho zero), desminimiza, redimensiona
-/// para `1280x800` e executa `window.center()`.
-fn ensure_safe_window_bounds(window: &tauri::WebviewWindow) {
+/// Garante que a janela principal esteja dentro dos limites seguros de um monitor conectado.
+/// Quando `reveal` é `true`, desminimiza, exibe (`show`) e foca (`set_focus`) a janela.
+fn ensure_safe_window_bounds(window: &tauri::WebviewWindow, reveal: bool) {
     let monitors = window.available_monitors().unwrap_or_default();
 
     let needs_reset = match (window.outer_position(), window.outer_size()) {
@@ -375,16 +444,59 @@ fn ensure_safe_window_bounds(window: &tauri::WebviewWindow) {
         }
     }
 
-    let _ = window.unminimize();
-    let _ = window.show();
-    let _ = window.set_focus();
+    if reveal {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
 }
 
-/// Watchdog de boot (5s): se o frontend React não confirmar `frontend_ready` em até 5 segundos,
-/// força um reload automático único do WebView para destravar qualquer engasgo inicial do Chromium.
-fn spawn_boot_watchdog(app_handle: tauri::AppHandle) {
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(5));
+/// Constrói a janela `"main"` programaticamente com `data_directory` isolado e `visible(false)`.
+fn build_main_window(
+    app: &tauri::App,
+    data_dir: Option<&Path>,
+) -> tauri::Result<tauri::WebviewWindow> {
+    let title = if cfg!(debug_assertions) {
+        "MacroFolio [DEV] — Macroalocação Hierárquica"
+    } else {
+        "MacroFolio — Macroalocação Hierárquica"
+    };
+
+    let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title(title)
+        .inner_size(1280.0, 800.0)
+        .min_inner_size(960.0, 640.0)
+        .resizable(true)
+        .center()
+        .transparent(false)
+        .background_color(Color(9, 13, 22, 255))
+        .visible(false)
+        .additional_browser_args(resolved_webview2_args());
+
+    if let Some(dir) = data_dir {
+        builder = builder.data_directory(dir.to_path_buf());
+    }
+
+    builder.build()
+}
+
+/// Task de segurança de exibição (800ms) + watchdog de boot (3.5s):
+/// - Após 800ms: garante que a janela seja exibida e focada mesmo que o frontend atrase o `show_main_window`.
+/// - Após 3.5s: se `frontend_ready` ainda não foi recebido, força um reload automático único do WebView.
+fn spawn_startup_guards(app_handle: tauri::AppHandle) {
+    let show_handle = app_handle.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        if EXITING.load(Ordering::SeqCst) || WINDOW_SHOWN.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Some(main_window) = show_handle.get_webview_window("main") {
+            ensure_safe_window_bounds(&main_window, true);
+        }
+    });
+
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(3500)).await;
         if EXITING.load(Ordering::SeqCst) || FRONTEND_READY.load(Ordering::SeqCst) {
             return;
         }
@@ -392,6 +504,7 @@ fn spawn_boot_watchdog(app_handle: tauri::AppHandle) {
             return;
         }
         if let Some(main_window) = app_handle.get_webview_window("main") {
+            ensure_safe_window_bounds(&main_window, true);
             let _ = main_window.eval("window.location.reload()");
         }
     });
@@ -422,25 +535,27 @@ fn trigger_clean_exit(window: &tauri::Window) {
 pub fn run() {
     configure_webview2_env();
 
-    // Single Instance deve ser sempre o PRIMEIRO plugin registrado no Builder
+    let mut builder = tauri::Builder::default();
+
+    // Em release, Single Instance é o PRIMEIRO plugin registrado (impedindo duas instâncias instaladas
+    // sem colidir com sessões paralelas de `tauri dev`, que possuem `data_directory` isolado).
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let builder =
-        tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    if !cfg!(debug_assertions) {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if EXITING.load(Ordering::SeqCst) {
                 return;
             }
             if let Some(main_window) = app.get_webview_window("main") {
-                ensure_safe_window_bounds(&main_window);
+                ensure_safe_window_bounds(&main_window, true);
             }
         }));
-
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    let builder = tauri::Builder::default();
+    }
 
     let app = match builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .invoke_handler(tauri::generate_handler![
+            show_main_window,
             frontend_ready,
             fetch_url_text,
             save_api_token,
@@ -451,10 +566,29 @@ pub fn run() {
             clear_portfolio_files
         ])
         .setup(|app| {
-            if let Some(main_window) = app.get_webview_window("main") {
-                ensure_safe_window_bounds(&main_window);
+            let data_dir = resolve_webview_data_dir(app);
+            if let Some(ref dir) = data_dir {
+                let _ = fs::create_dir_all(dir);
+                purge_stale_webview_locks(dir);
             }
-            spawn_boot_watchdog(app.handle().clone());
+
+            let main_window = match build_main_window(app, data_dir.as_deref()) {
+                Ok(win) => win,
+                Err(first_err) => {
+                    eprintln!(
+                        "[MacroFolio] Primeira tentativa de criar WebView2 falhou ({first_err}); tentando limpeza e retry..."
+                    );
+                    std::thread::sleep(Duration::from_millis(250));
+                    if let Some(ref dir) = data_dir {
+                        purge_stale_webview_locks(dir);
+                    }
+                    build_main_window(app, data_dir.as_deref())?
+                }
+            };
+
+            // Valida limites de tela mantendo a janela oculta até `show_main_window` ou safety-net de 800ms
+            ensure_safe_window_bounds(&main_window, false);
+            spawn_startup_guards(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -484,6 +618,6 @@ pub fn run() {
         }
     };
 
-    // Permite que o runtime Tauri conclua o Drop limpo do WebView2/COM ao sair (sem matar via exit abrupto)
+    // Permite que o runtime Tauri conclua o Drop limpo do WebView2/COM ao sair
     app.run(|_app_handle, _event| {});
 }

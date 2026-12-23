@@ -10,21 +10,7 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "windows": [
-      {
-        "label": "main",
-        "title": "MacroFolio — Macroalocação Hierárquica",
-        "width": 1380,
-        "height": 880,
-        "minWidth": 1024,
-        "minHeight": 680,
-        "resizable": true,
-        "center": true,
-        "visible": true,
-        "transparent": false,
-        "backgroundColor": "#090d16"
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": null
     }
