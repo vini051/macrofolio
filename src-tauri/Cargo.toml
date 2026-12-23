@@ -1,6 +1,6 @@
 [package]
 name = "macrofolio"
-version = "1.0.2"
+version = "1.0.3"
 description = "MacroFolio — Gestão de Carteira de Investimentos com Macroalocação Hierárquica (Offline-first)"
 authors = ["MacroFolio"]
 edition = "2021"
