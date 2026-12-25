@@ -8,6 +8,7 @@ import {
 import {
   buildPortfolioBackupJSON,
   clearPersistedStorage,
+  isAndroidRuntime,
   loadPortfolioState,
   parsePortfolioBackupJSON,
   sanitizeGraphViewport,
@@ -18,6 +19,7 @@ import {
 import {
   deleteSecureApiToken,
   getSecureApiToken,
+  isDesktopVaultRuntime,
   saveSecureApiToken,
   WEB_ISOLATED_TOKEN_KEY,
 } from '../secureVault'
@@ -222,5 +224,44 @@ describe('portfolioDb hydration, sanitization & credential isolation', () => {
     // Explicit deletion removes the token cleanly
     await deleteSecureApiToken()
     expect(await getSecureApiToken()).toBe('')
+  })
+
+  it('distinguishes Android WebView from Windows Desktop for isolated token storage', () => {
+    const originalNavigator = globalThis.navigator
+    const originalWindow = globalThis.window
+    try {
+      Object.defineProperty(globalThis, 'window', {
+        value: { __TAURI_INTERNALS__: {} },
+        configurable: true,
+        writable: true,
+      })
+
+      Object.defineProperty(globalThis, 'navigator', {
+        value: { userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36' },
+        configurable: true,
+        writable: true,
+      })
+      expect(isAndroidRuntime()).toBe(true)
+      expect(isDesktopVaultRuntime()).toBe(false)
+
+      Object.defineProperty(globalThis, 'navigator', {
+        value: { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
+        configurable: true,
+        writable: true,
+      })
+      expect(isAndroidRuntime()).toBe(false)
+      expect(isDesktopVaultRuntime()).toBe(true)
+    } finally {
+      Object.defineProperty(globalThis, 'navigator', {
+        value: originalNavigator,
+        configurable: true,
+        writable: true,
+      })
+      Object.defineProperty(globalThis, 'window', {
+        value: originalWindow,
+        configurable: true,
+        writable: true,
+      })
+    }
   })
 })

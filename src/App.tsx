@@ -18,6 +18,12 @@ import { AllocationTreeView } from './components/AllocationTreeView'
 import { ClearPortfolioModal } from './components/ClearPortfolioModal'
 import { ContributionBar } from './components/ContributionBar'
 import { DashboardView } from './components/DashboardView'
+import {
+  MobileBottomNav,
+  MobileFabSpeedDial,
+  MobileHeader,
+  type MobileTab,
+} from './components/MobileNavigation'
 import { MoveNodeModal } from './components/MoveNodeModal'
 import {
   NodeModal,
@@ -30,7 +36,7 @@ import {
   NaturalEquilibriumView,
   ShoppingListCard,
 } from './components/RebalanceViews'
-import { SettingsModal } from './components/SettingsModal'
+import { SettingsModal, SettingsPanelContent } from './components/SettingsModal'
 import { TopHeader, type PrimarySection } from './components/TopHeader'
 import {
   createEmptyRoot,
@@ -67,7 +73,11 @@ import {
   sanitizeUIState,
   savePortfolioState,
 } from './storage/portfolioDb'
-import { getSecureApiToken, saveSecureApiToken } from './storage/secureVault'
+import {
+  getSecureApiToken,
+  isDesktopVaultRuntime,
+  saveSecureApiToken,
+} from './storage/secureVault'
 import type {
   AssetNode,
   ContributionRecord,
@@ -83,13 +93,59 @@ interface ToastMessage {
   text: string
 }
 
+const MOBILE_GRAPH_HINT_KEY = 'macrofolio_mobile_graph_hint_dismissed_v1'
+
+function readMobileHintDismissed(): boolean {
+  try {
+    if (typeof localStorage === 'undefined') return false
+    return localStorage.getItem(MOBILE_GRAPH_HINT_KEY) === 'true'
+  } catch {
+    return false
+  }
+}
+
+function useIsMobile(): boolean {
+  const [isMobile, setIsMobile] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return false
+    }
+    return window.matchMedia('(max-width: 767px)').matches
+  })
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mediaQuery = window.matchMedia('(max-width: 767px)')
+    const handleChange = (event: MediaQueryListEvent) => {
+      setIsMobile(event.matches)
+    }
+
+    if (typeof mediaQuery.addEventListener === 'function') {
+      mediaQuery.addEventListener('change', handleChange)
+      return () => mediaQuery.removeEventListener('change', handleChange)
+    }
+
+    mediaQuery.addListener(handleChange)
+    return () => mediaQuery.removeListener(handleChange)
+  }, [])
+
+  return isMobile
+}
+
 export function App() {
+  const isMobile = useIsMobile()
   const [state, setState] = useState<PersistedPortfolioState>(() =>
     createSamplePortfolioState(),
   )
   const [hydrated, setHydrated] = useState(false)
   const [brapiToken, setBrapiToken] = useState<string>('')
   const [activeSection, setActiveSection] = useState<PrimarySection>('portfolio')
+  const [mobileTab, setMobileTab] = useState<MobileTab>('portfolio')
+  const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false)
+  const [fabOpen, setFabOpen] = useState<boolean>(false)
+  const [mobileHintDismissed, setMobileHintDismissed] = useState<boolean>(readMobileHintDismissed)
+  const [mobileContribSubtab, setMobileContribSubtab] = useState<'simulator' | 'history'>(
+    'simulator',
+  )
   const [contributionInput, setContributionInput] = useState<string>('2.500,00')
   const [showShoppingPanel, setShowShoppingPanel] = useState<boolean>(false)
   const [shoppingOverrides, setShoppingOverrides] = useState<Record<string, number>>({})
@@ -102,6 +158,25 @@ export function App() {
   const [flashedAssetIds, setFlashedAssetIds] = useState<Set<string>>(new Set())
 
   const activeTab = state.uiState.activeTab
+  const effectiveMobilePortfolioView: 'graph' | 'tree' | 'map' =
+    activeTab === 'tree' || activeTab === 'map' ? activeTab : 'graph'
+  const showMobileGraphHint =
+    isMobile &&
+    mobileTab === 'portfolio' &&
+    effectiveMobilePortfolioView === 'graph' &&
+    !mobileHintDismissed &&
+    !mobileMenuOpen
+
+  const dismissMobileGraphHint = useCallback(() => {
+    setMobileHintDismissed(true)
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(MOBILE_GRAPH_HINT_KEY, 'true')
+      }
+    } catch {
+      // Ignore storage quota/privacy errors
+    }
+  }, [])
 
   const showToast = useCallback((text: string, tone: ToastMessage['tone'] = 'info') => {
     const id = Date.now()
@@ -162,9 +237,9 @@ export function App() {
         setBrapiToken(trimmed)
         showToast(
           trimmed
-            ? isTauriRuntime()
+            ? isDesktopVaultRuntime()
               ? 'Token salvo no Gerenciador de Credenciais do Windows!'
-              : 'Token salvo com segurança em chave isolada local.'
+              : 'Token salvo com segurança no armazenamento isolado do dispositivo.'
             : 'Token removido do cofre de credenciais.',
           'success',
         )
@@ -179,6 +254,152 @@ export function App() {
     },
     [showToast],
   )
+
+  // Interceptação do botão "Voltar" nativo do Android (popstate / backbutton):
+  // fecha o overlay/menu/modal/balão atual ou retorna à aba Carteira em vez de fechar o app abruptamente.
+  const overlayHistoryActiveRef = useRef<boolean>(false)
+  const ignoringPopRef = useRef<boolean>(false)
+  const overlaySnapshotRef = useRef({
+    clearModalOpen,
+    nodeModalOpen: nodeModal.open,
+    movingNodeOpen: Boolean(movingNode),
+    settingsOpen,
+    fabOpen,
+    mobileMenuOpen,
+    showMobileGraphHint,
+    isMobile,
+    mobileTab,
+  })
+
+  useEffect(() => {
+    overlaySnapshotRef.current = {
+      clearModalOpen,
+      nodeModalOpen: nodeModal.open,
+      movingNodeOpen: Boolean(movingNode),
+      settingsOpen,
+      fabOpen,
+      mobileMenuOpen,
+      showMobileGraphHint,
+      isMobile,
+      mobileTab,
+    }
+  }, [
+    clearModalOpen,
+    nodeModal.open,
+    movingNode,
+    settingsOpen,
+    fabOpen,
+    mobileMenuOpen,
+    showMobileGraphHint,
+    isMobile,
+    mobileTab,
+  ])
+
+  const hasInterceptableOverlay = Boolean(
+    clearModalOpen ||
+      nodeModal.open ||
+      movingNode ||
+      settingsOpen ||
+      fabOpen ||
+      mobileMenuOpen ||
+      showMobileGraphHint ||
+      (isMobile && mobileTab !== 'portfolio'),
+  )
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.history?.pushState) return
+
+    if (hasInterceptableOverlay && !overlayHistoryActiveRef.current) {
+      overlayHistoryActiveRef.current = true
+      try {
+        window.history.pushState({ macrofolioOverlay: true }, '')
+      } catch {
+        overlayHistoryActiveRef.current = false
+      }
+    } else if (!hasInterceptableOverlay && overlayHistoryActiveRef.current) {
+      overlayHistoryActiveRef.current = false
+      const currentState = window.history.state as { macrofolioOverlay?: boolean } | null
+      if (currentState?.macrofolioOverlay === true) {
+        ignoringPopRef.current = true
+        window.history.back()
+      }
+    }
+  }, [hasInterceptableOverlay])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+
+    const closeTopmostOverlay = (): { closed: boolean; hasRemaining: boolean } => {
+      const snap = overlaySnapshotRef.current
+      const activeCount =
+        Number(snap.clearModalOpen) +
+        Number(snap.nodeModalOpen) +
+        Number(snap.movingNodeOpen) +
+        Number(snap.settingsOpen) +
+        Number(snap.fabOpen) +
+        Number(snap.mobileMenuOpen) +
+        Number(snap.showMobileGraphHint) +
+        Number(snap.isMobile && snap.mobileTab !== 'portfolio')
+
+      if (activeCount === 0) {
+        return { closed: false, hasRemaining: false }
+      }
+
+      if (snap.clearModalOpen) {
+        setClearModalOpen(false)
+      } else if (snap.nodeModalOpen) {
+        setNodeModal({ open: false })
+      } else if (snap.movingNodeOpen) {
+        setMovingNode(null)
+      } else if (snap.settingsOpen) {
+        setSettingsOpen(false)
+      } else if (snap.fabOpen) {
+        setFabOpen(false)
+      } else if (snap.mobileMenuOpen) {
+        setMobileMenuOpen(false)
+      } else if (snap.showMobileGraphHint) {
+        dismissMobileGraphHint()
+      } else if (snap.isMobile && snap.mobileTab !== 'portfolio') {
+        setMobileTab('portfolio')
+      }
+
+      return { closed: true, hasRemaining: activeCount > 1 }
+    }
+
+    const handlePopState = () => {
+      if (ignoringPopRef.current) {
+        ignoringPopRef.current = false
+        return
+      }
+      if (!overlayHistoryActiveRef.current) return
+
+      const { closed, hasRemaining } = closeTopmostOverlay()
+      if (closed && hasRemaining) {
+        overlayHistoryActiveRef.current = true
+        try {
+          window.history.pushState({ macrofolioOverlay: true }, '')
+        } catch {
+          overlayHistoryActiveRef.current = false
+        }
+      } else {
+        overlayHistoryActiveRef.current = false
+      }
+    }
+
+    const handleNativeBackButton = (event: Event) => {
+      const { closed } = closeTopmostOverlay()
+      if (closed) {
+        event.preventDefault()
+      }
+    }
+
+    window.addEventListener('popstate', handlePopState)
+    document.addEventListener('backbutton', handleNativeBackButton)
+    return () => {
+      window.removeEventListener('popstate', handlePopState)
+      document.removeEventListener('backbutton', handleNativeBackButton)
+    }
+  }, [dismissMobileGraphHint])
 
   const latestStateRef = useRef<PersistedPortfolioState>(state)
   const saveTimerRef = useRef<number | null>(null)
@@ -493,18 +714,24 @@ export function App() {
     )
   }
 
-  // Native Tauri Save As / Web File System / Blob Export
+  // Native Tauri Save As / Android Downloads / Web Share / File System / Blob Export
   const handleExportBackup = async () => {
     try {
       const result = await exportPortfolioBackupJSON(state)
       if (result.cancelled) return
       if (result.saved) {
-        showToast(
-          result.filePath
-            ? `Backup salvo com sucesso em: ${result.filePath}`
-            : 'Backup JSON exportado com sucesso!',
-          'success',
-        )
+        if (result.method === 'tauri_android_download' && result.filePath) {
+          showToast(`Backup salvo na pasta do dispositivo: ${result.filePath}`, 'success')
+        } else if (result.method === 'web_share' && result.filePath) {
+          showToast(`Backup "${result.filePath}" compartilhado com sucesso!`, 'success')
+        } else {
+          showToast(
+            result.filePath
+              ? `Backup salvo com sucesso em: ${result.filePath}`
+              : 'Backup JSON exportado com sucesso!',
+            'success',
+          )
+        }
       }
     } catch (err) {
       showToast(
@@ -752,8 +979,258 @@ export function App() {
     </div>
   )
 
+  const handleManualUsdBrlChange = (rate: number) => {
+    setState((prev) => ({
+      ...prev,
+      usdBrlRate: rate,
+      usdBrlSource: 'manual',
+      usdBrlUpdatedAt: new Date().toISOString(),
+    }))
+  }
+
+  const handleOpenRootCategoryModal = () => {
+    setNodeModal({
+      open: true,
+      mode: 'add_category',
+      parentId: 'root',
+      parentName: state.root.name,
+    })
+  }
+
+  const renderContributionBar = () => (
+    <ContributionBar
+      rawInput={contributionInput}
+      onRawInputChange={(val) => setContributionInput(val)}
+      simulation={simulation}
+      isTreeValid={computed.isValid}
+      sweepLeftoverCash={state.settings.sweepLeftoverCash}
+      onToggleSweep={() =>
+        updateSettings({ sweepLeftoverCash: !state.settings.sweepLeftoverCash })
+      }
+      showShoppingPanel={showShoppingPanel}
+      onToggleShoppingPanel={() => setShowShoppingPanel((s) => !s)}
+      onConfirmContribution={handleConfirmContribution}
+    />
+  )
+
+  const renderShoppingList = () =>
+    simulation ? (
+      <ShoppingListCard
+        simulation={simulation}
+        hasManualOverrides={hasManualShoppingOverrides}
+        sweepLeftoverCash={state.settings.sweepLeftoverCash}
+        onToggleSweep={() =>
+          updateSettings({
+            sweepLeftoverCash: !state.settings.sweepLeftoverCash,
+          })
+        }
+        onUpdateItemQuantity={(nodeId, nextQty) =>
+          setShoppingOverrides((prev) => ({
+            ...prev,
+            [nodeId]: nextQty,
+          }))
+        }
+        onResetManualOverrides={() => setShoppingOverrides({})}
+        onConfirmContribution={handleConfirmContribution}
+      />
+    ) : null
+
+  const renderGraphView = () => (
+    <AllocationGraphView
+      root={computed.root}
+      usdBrlRate={state.usdBrlRate}
+      theme={state.settings.theme}
+      orientation={state.uiState.graphOrientation}
+      savedViewport={state.uiState.graphViewport}
+      showMiniMap={state.uiState.showMiniMap}
+      nodeAllocationsBRL={simulation?.nodeAllocationsBRL}
+      flashedAssetIds={flashedAssetIds}
+      onOrientationChange={(graphOrientation) => updateUIState({ graphOrientation })}
+      onViewportChange={(graphViewport) => updateUIState({ graphViewport })}
+      onToggleMiniMap={() => updateUIState({ showMiniMap: !state.uiState.showMiniMap })}
+      onToggleCollapse={(nodeId) =>
+        setState((prev) => ({
+          ...prev,
+          root: toggleNodeCollapse(prev.root, nodeId),
+        }))
+      }
+      onExpandAll={() =>
+        setState((prev) => ({
+          ...prev,
+          root: setAllCollapsed(prev.root, false),
+        }))
+      }
+      onCollapseAll={() =>
+        setState((prev) => ({
+          ...prev,
+          root: setAllCollapsed(prev.root, true),
+        }))
+      }
+      onInlineTargetChange={handleInlineTargetChange}
+      onInlineAssetEdit={handleInlineAssetEdit}
+      onNormalizeCategory={(catId) =>
+        setState((prev) => ({
+          ...prev,
+          root: normalizeChildrenTargets(prev.root, catId),
+        }))
+      }
+      onAddCategory={(parentId, parentName) =>
+        setNodeModal({
+          open: true,
+          mode: 'add_category',
+          parentId,
+          parentName,
+        })
+      }
+      onAddAsset={(parentId, parentName) =>
+        setNodeModal({
+          open: true,
+          mode: 'add_asset',
+          parentId,
+          parentName,
+        })
+      }
+      onEditNode={(node, parentId, parentName) =>
+        setNodeModal({
+          open: true,
+          mode: 'edit',
+          parentId,
+          parentName,
+          node,
+        })
+      }
+      onTradeAsset={handleTradeAsset}
+      onMoveNode={(node) => setMovingNode(node)}
+      onDeleteNode={handleDeleteNode}
+    />
+  )
+
+  const renderTreeView = () => (
+    <AllocationTreeView
+      root={computed.root}
+      usdBrlRate={state.usdBrlRate}
+      nodeAllocationsBRL={simulation?.nodeAllocationsBRL}
+      flashedAssetIds={flashedAssetIds}
+      onToggleCollapse={(nodeId) =>
+        setState((prev) => ({
+          ...prev,
+          root: toggleNodeCollapse(prev.root, nodeId),
+        }))
+      }
+      onInlineTargetChange={handleInlineTargetChange}
+      onInlineAssetEdit={handleInlineAssetEdit}
+      onNormalizeCategory={(catId) =>
+        setState((prev) => ({
+          ...prev,
+          root: normalizeChildrenTargets(prev.root, catId),
+        }))
+      }
+      onAddCategory={(parentId, parentName) =>
+        setNodeModal({
+          open: true,
+          mode: 'add_category',
+          parentId,
+          parentName,
+        })
+      }
+      onAddAsset={(parentId, parentName) =>
+        setNodeModal({
+          open: true,
+          mode: 'add_asset',
+          parentId,
+          parentName,
+        })
+      }
+      onEditNode={(node, parentId, parentName) =>
+        setNodeModal({
+          open: true,
+          mode: 'edit',
+          parentId,
+          parentName,
+          node,
+        })
+      }
+      onTradeAsset={handleTradeAsset}
+      onMoveNode={(node) => setMovingNode(node)}
+      onDeleteNode={handleDeleteNode}
+    />
+  )
+
+  const renderMapView = () => (
+    <AllocationMapView
+      root={computed.root}
+      usdBrlRate={state.usdBrlRate}
+      nodeAllocationsBRL={simulation?.nodeAllocationsBRL}
+      onToggleCollapse={(nodeId) =>
+        setState((prev) => ({
+          ...prev,
+          root: toggleNodeCollapse(prev.root, nodeId),
+        }))
+      }
+      onNormalizeCategory={(catId) =>
+        setState((prev) => ({
+          ...prev,
+          root: normalizeChildrenTargets(prev.root, catId),
+        }))
+      }
+      onAddCategory={(parentId, parentName) =>
+        setNodeModal({
+          open: true,
+          mode: 'add_category',
+          parentId,
+          parentName,
+        })
+      }
+      onAddAsset={(parentId, parentName) =>
+        setNodeModal({
+          open: true,
+          mode: 'add_asset',
+          parentId,
+          parentName,
+        })
+      }
+      onEditNode={(node, parentId, parentName) =>
+        setNodeModal({
+          open: true,
+          mode: 'edit',
+          parentId,
+          parentName,
+          node,
+        })
+      }
+      onTradeAsset={handleTradeAsset}
+      onMoveNode={(node) => setMovingNode(node)}
+      onDeleteNode={handleDeleteNode}
+    />
+  )
+
+  const isGraphFullBleed = isMobile
+    ? mobileTab === 'portfolio' && effectiveMobilePortfolioView === 'graph'
+    : activeSection === 'portfolio' && activeTab === 'graph'
+
   return (
     <div className="flex min-h-screen flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      <MobileHeader
+        totalValueBRL={computed.totalValueBRL}
+        leafCount={computed.leafCount}
+        isTreeValid={computed.isValid}
+        activeView={effectiveMobilePortfolioView}
+        menuOpen={mobileMenuOpen}
+        showGraphHint={showMobileGraphHint}
+        isSyncingQuotes={isSyncingQuotes}
+        onToggleMenu={() => {
+          setFabOpen(false)
+          setMobileMenuOpen((open) => !open)
+        }}
+        onCloseMenu={() => setMobileMenuOpen(false)}
+        onSelectPortfolioView={(view) => {
+          updateUIState({ activeTab: view })
+          setMobileTab('portfolio')
+        }}
+        onSyncQuotes={handleSyncQuotes}
+        onDismissGraphHint={dismissMobileGraphHint}
+      />
+
       <TopHeader
         activeSection={activeSection}
         onSelectSection={setActiveSection}
@@ -767,14 +1244,7 @@ export function App() {
         leafCount={computed.leafCount}
         isTreeValid={computed.isValid}
         onSyncQuotes={handleSyncQuotes}
-        onManualUsdBrlChange={(rate) =>
-          setState((prev) => ({
-            ...prev,
-            usdBrlRate: rate,
-            usdBrlSource: 'manual',
-            usdBrlUpdatedAt: new Date().toISOString(),
-          }))
-        }
+        onManualUsdBrlChange={handleManualUsdBrlChange}
         onToggleTargetLockMode={() =>
           updateSettings({
             targetLockMode:
@@ -792,10 +1262,10 @@ export function App() {
       />
 
       <main
-        className={`mx-auto flex w-full max-w-[2400px] flex-1 flex-col px-4 sm:px-6 ${
-          activeSection === 'portfolio' && activeTab === 'graph'
-            ? 'gap-2.5 py-2.5'
-            : 'gap-4 py-4'
+        className={`mx-auto flex w-full max-w-[2400px] flex-1 flex-col px-3 sm:px-6 ${
+          isGraphFullBleed
+            ? 'gap-2 pt-2 pb-[calc(4.75rem+env(safe-area-inset-bottom))] md:gap-2.5 md:py-2.5'
+            : 'gap-3.5 pt-3 pb-[calc(5.25rem+env(safe-area-inset-bottom))] md:gap-4 md:py-4'
         }`}
       >
         {/* Global Validation Alert Banner */}
@@ -845,7 +1315,162 @@ export function App() {
           </div>
         )}
 
-        {activeSection === 'dashboard' ? (
+        {isMobile ? (
+          <>
+            {mobileTab === 'portfolio' && (
+              <>
+                {effectiveMobilePortfolioView === 'graph' ? (
+                  <section
+                    id="graph-workspace-shell"
+                    className="surface-panel flex flex-1 flex-col overflow-hidden rounded-xl"
+                  >
+                    {renderGraphView()}
+                  </section>
+                ) : (
+                  <>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-[var(--text-secondary)]">
+                        {effectiveMobilePortfolioView === 'tree'
+                          ? 'Lista Hierárquica'
+                          : 'Mapa Aninhado'}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setState((prev) => ({
+                              ...prev,
+                              root: setAllCollapsed(prev.root, false),
+                            }))
+                          }
+                          className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)]"
+                        >
+                          <ChevronsUpDown className="h-3.5 w-3.5" />
+                          <span>Expandir</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setState((prev) => ({
+                              ...prev,
+                              root: setAllCollapsed(prev.root, true),
+                            }))
+                          }
+                          className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)]"
+                        >
+                          <ChevronsDownUp className="h-3.5 w-3.5" />
+                          <span>Recolher</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {effectiveMobilePortfolioView === 'tree'
+                      ? renderTreeView()
+                      : renderMapView()}
+                  </>
+                )}
+              </>
+            )}
+
+            {mobileTab === 'contributions' && (
+              <div className="flex flex-col gap-3.5">
+                <div className="grid grid-cols-2 gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-1">
+                  <button
+                    type="button"
+                    onClick={() => setMobileContribSubtab('simulator')}
+                    className={`flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition ${
+                      mobileContribSubtab === 'simulator'
+                        ? 'bg-emerald-600 text-white shadow-xs dark:bg-emerald-500/20 dark:text-emerald-300 dark:ring-1 dark:ring-emerald-500/35'
+                        : 'text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    <Scale className="h-3.5 w-3.5" />
+                    <span>Simulador &amp; Equilíbrio</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMobileContribSubtab('history')}
+                    className={`flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition ${
+                      mobileContribSubtab === 'history'
+                        ? 'bg-emerald-600 text-white shadow-xs dark:bg-emerald-500/20 dark:text-emerald-300 dark:ring-1 dark:ring-emerald-500/35'
+                        : 'text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    <History className="h-3.5 w-3.5" />
+                    <span>Histórico ({state.history.length})</span>
+                  </button>
+                </div>
+
+                {mobileContribSubtab === 'simulator' ? (
+                  <>
+                    {renderContributionBar()}
+                    {showShoppingPanel && renderShoppingList()}
+                    <NaturalEquilibriumView
+                      report={equilibrium}
+                      isTreeValid={computed.isValid}
+                      onApplyNeededAsContribution={(amountBRL) => {
+                        setContributionInput(amountBRL.toFixed(2).replace('.', ','))
+                        setShowShoppingPanel(true)
+                        window.scrollTo({ top: 0, behavior: 'smooth' })
+                      }}
+                    />
+                  </>
+                ) : (
+                  <ContributionHistoryView history={state.history} />
+                )}
+              </div>
+            )}
+
+            {mobileTab === 'dashboard' && (
+              <DashboardView
+                portfolio={computed}
+                equilibrium={equilibrium}
+                theme={state.settings.theme}
+                onJumpToRebalance={(suggestedAmountBRL) => {
+                  if (suggestedAmountBRL && suggestedAmountBRL > 0) {
+                    setContributionInput(suggestedAmountBRL.toFixed(2).replace('.', ','))
+                  }
+                  setShowShoppingPanel(true)
+                  setMobileContribSubtab('simulator')
+                  setMobileTab('contributions')
+                }}
+              />
+            )}
+
+            {mobileTab === 'settings' && (
+              <section
+                aria-label="Ajustes e Dados Locais"
+                className="surface-panel rounded-2xl p-4"
+              >
+                <div className="mb-4">
+                  <h2 className="font-display text-base font-bold text-[var(--text-primary)]">
+                    Ajustes &amp; Dados Locais
+                  </h2>
+                  <p className="text-xs text-[var(--text-secondary)]">
+                    Privacidade, tema, cotações, token brapi.dev e backup JSON local.
+                  </p>
+                </div>
+                <SettingsPanelContent
+                  settings={state.settings}
+                  brapiToken={brapiToken}
+                  isDesktopVault={isDesktopVaultRuntime()}
+                  onUpdateSettings={updateSettings}
+                  onSaveApiToken={handleSaveApiToken}
+                  onExportBackup={handleExportBackup}
+                  onImportBackup={handleImportBackup}
+                  onRestoreSample={handleRestoreSample}
+                  onRequestClearPortfolio={() => setClearModalOpen(true)}
+                  mobileQuickControls={{
+                    usdBrlRate: state.usdBrlRate,
+                    isSyncingQuotes,
+                    onSyncQuotes: handleSyncQuotes,
+                    onManualUsdBrlChange: handleManualUsdBrlChange,
+                  }}
+                />
+              </section>
+            )}
+          </>
+        ) : activeSection === 'dashboard' ? (
           <DashboardView
             portfolio={computed}
             equilibrium={equilibrium}
@@ -862,43 +1487,12 @@ export function App() {
         ) : (
           <>
             {/* Top New Contribution Simulator Bar */}
-            <ContributionBar
-              rawInput={contributionInput}
-              onRawInputChange={(val) => setContributionInput(val)}
-              simulation={simulation}
-              isTreeValid={computed.isValid}
-              sweepLeftoverCash={state.settings.sweepLeftoverCash}
-              onToggleSweep={() =>
-                updateSettings({ sweepLeftoverCash: !state.settings.sweepLeftoverCash })
-              }
-              showShoppingPanel={showShoppingPanel}
-              onToggleShoppingPanel={() => setShowShoppingPanel((s) => !s)}
-              onConfirmContribution={handleConfirmContribution}
-            />
+            {renderContributionBar()}
 
             {/* Editable Shopping List sits smoothly right below ContributionBar, ABOVE the coupled Workspace Toolbar + Graph */}
             {(activeTab === 'graph' || activeTab === 'tree' || activeTab === 'map') &&
               showShoppingPanel &&
-              simulation && (
-                <ShoppingListCard
-                  simulation={simulation}
-                  hasManualOverrides={hasManualShoppingOverrides}
-                  sweepLeftoverCash={state.settings.sweepLeftoverCash}
-                  onToggleSweep={() =>
-                    updateSettings({
-                      sweepLeftoverCash: !state.settings.sweepLeftoverCash,
-                    })
-                  }
-                  onUpdateItemQuantity={(nodeId, nextQty) =>
-                    setShoppingOverrides((prev) => ({
-                      ...prev,
-                      [nodeId]: nextQty,
-                    }))
-                  }
-                  onResetManualOverrides={() => setShoppingOverrides({})}
-                  onConfirmContribution={handleConfirmContribution}
-                />
-              )}
+              renderShoppingList()}
 
             {/* Visually Coupled Graph Container: Segmented Control Toolbar + Canvas with Zero Gap */}
             {activeTab === 'graph' ? (
@@ -907,182 +1501,15 @@ export function App() {
                 className="surface-panel flex flex-1 flex-col overflow-hidden rounded-xl"
               >
                 {renderWorkspaceToolbar(true)}
-                <AllocationGraphView
-                  root={computed.root}
-                  usdBrlRate={state.usdBrlRate}
-                  theme={state.settings.theme}
-                  orientation={state.uiState.graphOrientation}
-                  savedViewport={state.uiState.graphViewport}
-                  showMiniMap={state.uiState.showMiniMap}
-                  nodeAllocationsBRL={simulation?.nodeAllocationsBRL}
-                  flashedAssetIds={flashedAssetIds}
-                  onOrientationChange={(graphOrientation) =>
-                    updateUIState({ graphOrientation })
-                  }
-                  onViewportChange={(graphViewport) =>
-                    updateUIState({ graphViewport })
-                  }
-                  onToggleMiniMap={() =>
-                    updateUIState({ showMiniMap: !state.uiState.showMiniMap })
-                  }
-                  onToggleCollapse={(nodeId) =>
-                    setState((prev) => ({
-                      ...prev,
-                      root: toggleNodeCollapse(prev.root, nodeId),
-                    }))
-                  }
-                  onExpandAll={() =>
-                    setState((prev) => ({
-                      ...prev,
-                      root: setAllCollapsed(prev.root, false),
-                    }))
-                  }
-                  onCollapseAll={() =>
-                    setState((prev) => ({
-                      ...prev,
-                      root: setAllCollapsed(prev.root, true),
-                    }))
-                  }
-                  onInlineTargetChange={handleInlineTargetChange}
-                  onInlineAssetEdit={handleInlineAssetEdit}
-                  onNormalizeCategory={(catId) =>
-                    setState((prev) => ({
-                      ...prev,
-                      root: normalizeChildrenTargets(prev.root, catId),
-                    }))
-                  }
-                  onAddCategory={(parentId, parentName) =>
-                    setNodeModal({
-                      open: true,
-                      mode: 'add_category',
-                      parentId,
-                      parentName,
-                    })
-                  }
-                  onAddAsset={(parentId, parentName) =>
-                    setNodeModal({
-                      open: true,
-                      mode: 'add_asset',
-                      parentId,
-                      parentName,
-                    })
-                  }
-                  onEditNode={(node, parentId, parentName) =>
-                    setNodeModal({
-                      open: true,
-                      mode: 'edit',
-                      parentId,
-                      parentName,
-                      node,
-                    })
-                  }
-                  onTradeAsset={handleTradeAsset}
-                  onMoveNode={(node) => setMovingNode(node)}
-                  onDeleteNode={handleDeleteNode}
-                />
+                {renderGraphView()}
               </section>
             ) : (
               <>
                 {renderWorkspaceToolbar(false)}
 
-                {activeTab === 'tree' && (
-                  <AllocationTreeView
-                    root={computed.root}
-                    usdBrlRate={state.usdBrlRate}
-                    nodeAllocationsBRL={simulation?.nodeAllocationsBRL}
-                    flashedAssetIds={flashedAssetIds}
-                    onToggleCollapse={(nodeId) =>
-                      setState((prev) => ({
-                        ...prev,
-                        root: toggleNodeCollapse(prev.root, nodeId),
-                      }))
-                    }
-                    onInlineTargetChange={handleInlineTargetChange}
-                    onInlineAssetEdit={handleInlineAssetEdit}
-                    onNormalizeCategory={(catId) =>
-                      setState((prev) => ({
-                        ...prev,
-                        root: normalizeChildrenTargets(prev.root, catId),
-                      }))
-                    }
-                    onAddCategory={(parentId, parentName) =>
-                      setNodeModal({
-                        open: true,
-                        mode: 'add_category',
-                        parentId,
-                        parentName,
-                      })
-                    }
-                    onAddAsset={(parentId, parentName) =>
-                      setNodeModal({
-                        open: true,
-                        mode: 'add_asset',
-                        parentId,
-                        parentName,
-                      })
-                    }
-                    onEditNode={(node, parentId, parentName) =>
-                      setNodeModal({
-                        open: true,
-                        mode: 'edit',
-                        parentId,
-                        parentName,
-                        node,
-                      })
-                    }
-                    onTradeAsset={handleTradeAsset}
-                    onMoveNode={(node) => setMovingNode(node)}
-                    onDeleteNode={handleDeleteNode}
-                  />
-                )}
+                {activeTab === 'tree' && renderTreeView()}
 
-                {activeTab === 'map' && (
-                  <AllocationMapView
-                    root={computed.root}
-                    usdBrlRate={state.usdBrlRate}
-                    nodeAllocationsBRL={simulation?.nodeAllocationsBRL}
-                    onToggleCollapse={(nodeId) =>
-                      setState((prev) => ({
-                        ...prev,
-                        root: toggleNodeCollapse(prev.root, nodeId),
-                      }))
-                    }
-                    onNormalizeCategory={(catId) =>
-                      setState((prev) => ({
-                        ...prev,
-                        root: normalizeChildrenTargets(prev.root, catId),
-                      }))
-                    }
-                    onAddCategory={(parentId, parentName) =>
-                      setNodeModal({
-                        open: true,
-                        mode: 'add_category',
-                        parentId,
-                        parentName,
-                      })
-                    }
-                    onAddAsset={(parentId, parentName) =>
-                      setNodeModal({
-                        open: true,
-                        mode: 'add_asset',
-                        parentId,
-                        parentName,
-                      })
-                    }
-                    onEditNode={(node, parentId, parentName) =>
-                      setNodeModal({
-                        open: true,
-                        mode: 'edit',
-                        parentId,
-                        parentName,
-                        node,
-                      })
-                    }
-                    onTradeAsset={handleTradeAsset}
-                    onMoveNode={(node) => setMovingNode(node)}
-                    onDeleteNode={handleDeleteNode}
-                  />
-                )}
+                {activeTab === 'map' && renderMapView()}
 
                 {activeTab === 'equilibrium' && (
                   <NaturalEquilibriumView
@@ -1104,6 +1531,34 @@ export function App() {
           </>
         )}
       </main>
+
+      {/* Mobile FAB Speed Dial (Carteira tab only) */}
+      {isMobile && mobileTab === 'portfolio' && (
+        <MobileFabSpeedDial
+          open={fabOpen}
+          onToggle={() => {
+            if (showMobileGraphHint) dismissMobileGraphHint()
+            setMobileMenuOpen(false)
+            setFabOpen((open) => !open)
+          }}
+          onClose={() => setFabOpen(false)}
+          onAddCategory={handleOpenRootCategoryModal}
+          onAddAsset={handleOpenQuickAddAsset}
+        />
+      )}
+
+      {/* Mobile Fixed Bottom Navigation Bar */}
+      <MobileBottomNav
+        activeTab={mobileTab}
+        onSelectTab={(nextTab) => {
+          setMobileMenuOpen(false)
+          setFabOpen(false)
+          if (nextTab === 'contributions' && simulation) {
+            setShowShoppingPanel(true)
+          }
+          setMobileTab(nextTab)
+        }}
+      />
 
       {/* Modals */}
       <NodeModal
@@ -1238,7 +1693,7 @@ export function App() {
         open={settingsOpen}
         settings={state.settings}
         brapiToken={brapiToken}
-        isDesktopVault={isTauriRuntime()}
+        isDesktopVault={isDesktopVaultRuntime()}
         onClose={() => setSettingsOpen(false)}
         onUpdateSettings={updateSettings}
         onSaveApiToken={handleSaveApiToken}
@@ -1259,7 +1714,7 @@ export function App() {
       {toast && (
         <div
           role="status"
-          className={`fixed right-5 bottom-5 z-50 max-w-md rounded-xl border px-4 py-3 text-xs font-semibold shadow-xl backdrop-blur-md ${
+          className={`fixed right-3 left-3 bottom-[calc(5rem+env(safe-area-inset-bottom))] z-50 rounded-xl border px-4 py-3 text-xs font-semibold shadow-xl backdrop-blur-md md:right-5 md:bottom-5 md:left-auto md:max-w-md ${
             toast.tone === 'success'
               ? 'border-emerald-500/45 bg-emerald-950/92 text-emerald-200'
               : toast.tone === 'warning'

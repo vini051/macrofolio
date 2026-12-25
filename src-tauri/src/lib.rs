@@ -1,20 +1,33 @@
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, Once, OnceLock};
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tauri::window::Color;
-use tauri::{
-    LogicalSize, Manager, Monitor, PhysicalSize, WebviewUrl, WebviewWindowBuilder, WindowEvent,
-};
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
+#[cfg(not(target_os = "android"))]
+use std::path::PathBuf;
+#[cfg(not(target_os = "android"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_os = "android"))]
+use std::sync::Once;
+#[cfg(not(target_os = "android"))]
+use tauri::{LogicalSize, Monitor, PhysicalSize, WindowEvent};
+
+#[cfg(not(target_os = "android"))]
 static WEBVIEW2_ENV_INIT: Once = Once::new();
+#[cfg(not(target_os = "android"))]
 static WEBVIEW2_ARGS: OnceLock<String> = OnceLock::new();
+#[cfg(not(target_os = "android"))]
 static EXITING: AtomicBool = AtomicBool::new(false);
+#[cfg(not(target_os = "android"))]
 static FRONTEND_READY: AtomicBool = AtomicBool::new(false);
+#[cfg(not(target_os = "android"))]
 static WINDOW_SHOWN: AtomicBool = AtomicBool::new(false);
+#[cfg(not(target_os = "android"))]
 static WATCHDOG_RELOADED: AtomicBool = AtomicBool::new(false);
+
 static FILE_IO_LOCK: Mutex<()> = Mutex::new(());
 static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
@@ -22,7 +35,9 @@ const PORTFOLIO_DATA_FILE: &str = "portfolio-data.json";
 const PORTFOLIO_BACKUP_FILE: &str = "portfolio-data.bak.json";
 const PORTFOLIO_TMP_FILE: &str = "portfolio-data.json.tmp";
 
+#[cfg(not(target_os = "android"))]
 const KEYRING_SERVICE: &str = "com.macrofolio.desktop";
+#[cfg(not(target_os = "android"))]
 const KEYRING_BRAPI_USER: &str = "brapi_token";
 
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -37,11 +52,12 @@ const ALLOWED_QUOTE_HOSTS: &[&str] = &[
     "api.binance.com",
 ];
 
-/// Configura os argumentos do Chromium/WebView2 antes de inicializar o Tauri Builder.
+/// Configura os argumentos do Chromium/WebView2 antes de inicializar o Tauri Builder no Desktop.
 /// - Elimina tela preta por oclusão nativa, falha de MPO/DirectComposition e cache de shader GPU corrompido.
 /// - Suprime restauração automática de sessão corrompida do Chromium.
 /// - Suporta `--safe-mode` ou `--software-rendering` na linha de comando (injeta `--disable-gpu`).
 /// - Remove `--disable-gpu-vsync` caso herdado do ambiente (instável em monitores de alta taxa no Windows 11).
+#[cfg(not(target_os = "android"))]
 pub fn configure_webview2_env() {
     WEBVIEW2_ENV_INIT.call_once(|| {
         let mut args = vec![
@@ -75,6 +91,10 @@ pub fn configure_webview2_env() {
     });
 }
 
+#[cfg(target_os = "android")]
+pub fn configure_webview2_env() {}
+
+#[cfg(not(target_os = "android"))]
 fn resolved_webview2_args() -> &'static str {
     configure_webview2_env();
     WEBVIEW2_ARGS.get().map(String::as_str).unwrap_or(
@@ -83,14 +103,15 @@ fn resolved_webview2_args() -> &'static str {
 }
 
 /// Resolve o diretório de dados do WebView2 isolando estritamente `dev` e `release`:
-/// - `dev` (`debug_assertions`): `%LOCALAPPDATA%\MacroFolio-Dev` (WebView2 cria `EBWebView` interno)
-/// - `release`: `app_local_data_dir()` (`%LOCALAPPDATA%\com.macrofolio.desktop`, preservando dados da v1.0.2)
+/// - `dev` (`debug_assertions`): `%LOCALAPPDATA%\MacroFolio-Dev\EBWebView`
+/// - `release`: `app_local_data_dir()` (diretório padrão da release, preservando dados salvos)
+#[cfg(not(target_os = "android"))]
 fn resolve_webview_data_dir(app: &tauri::App) -> Option<PathBuf> {
     if cfg!(debug_assertions) {
         app.path()
             .local_data_dir()
             .ok()
-            .map(|dir| dir.join("MacroFolio-Dev"))
+            .map(|dir| dir.join("MacroFolio-Dev").join("EBWebView"))
     } else {
         app.path().app_local_data_dir().ok().or_else(|| {
             app.path()
@@ -103,6 +124,7 @@ fn resolve_webview_data_dir(app: &tauri::App) -> Option<PathBuf> {
 
 /// Remove arquivos de lock órfãos deixados por processos `msedgewebview2.exe` encerrados abruptamente,
 /// antes de instanciar o WebView2 (executado somente após a validação do `single-instance`).
+#[cfg(not(target_os = "android"))]
 fn purge_stale_webview_locks(data_dir: &Path) {
     const LOCK_FILES: &[&str] = &[
         "lockfile",
@@ -113,6 +135,7 @@ fn purge_stale_webview_locks(data_dir: &Path) {
 
     let candidate_dirs = [
         data_dir.to_path_buf(),
+        data_dir.join("Default"),
         data_dir.join("EBWebView"),
         data_dir.join("EBWebView").join("Default"),
     ];
@@ -160,8 +183,9 @@ fn write_atomic_file(target: &Path, tmp: &Path, payload: &str) -> Result<(), Str
     Ok(())
 }
 
-/// Exibe e foca a janela principal assim que o frontend concluir o primeiro frame pintado,
+/// Exibe e foca a janela principal no Desktop assim que o frontend concluir o primeiro frame pintado,
 /// eliminando qualquer flash preto (`#000000`) durante a subida do WebView2.
+#[cfg(not(target_os = "android"))]
 #[tauri::command]
 fn show_main_window(window: tauri::WebviewWindow) {
     FRONTEND_READY.store(true, Ordering::SeqCst);
@@ -169,7 +193,12 @@ fn show_main_window(window: tauri::WebviewWindow) {
     ensure_safe_window_bounds(&window, true);
 }
 
+#[cfg(target_os = "android")]
+#[tauri::command]
+fn show_main_window() {}
+
 /// Sinaliza ao backend Rust que o React montou com sucesso, desarmando o watchdog de boot.
+#[cfg(not(target_os = "android"))]
 #[tauri::command]
 fn frontend_ready(window: tauri::WebviewWindow) {
     FRONTEND_READY.store(true, Ordering::SeqCst);
@@ -177,6 +206,10 @@ fn frontend_ready(window: tauri::WebviewWindow) {
         ensure_safe_window_bounds(&window, true);
     }
 }
+
+#[cfg(target_os = "android")]
+#[tauri::command]
+fn frontend_ready() {}
 
 fn get_http_client() -> &'static reqwest::Client {
     HTTP_CLIENT.get_or_init(|| {
@@ -189,7 +222,7 @@ fn get_http_client() -> &'static reqwest::Client {
     })
 }
 
-/// Executa requisição HTTP GET nativa pelo sistema operacional (sem bloqueio de CORS do WebView2)
+/// Executa requisição HTTP GET nativa pelo sistema operacional (sem bloqueio de CORS do WebView)
 /// para provedores confiáveis de cotações (Yahoo Finance, brapi.dev, CoinGecko, Binance, câmbio).
 #[tauri::command]
 async fn fetch_url_text(url: String, timeout_ms: Option<u64>) -> Result<String, String> {
@@ -233,6 +266,7 @@ async fn fetch_url_text(url: String, timeout_ms: Option<u64>) -> Result<String, 
         .map_err(|e| format!("Erro ao ler resposta de {host}: {e}"))
 }
 
+#[cfg(not(target_os = "android"))]
 fn brapi_keyring_entry() -> Result<keyring::Entry, String> {
     keyring::Entry::new(KEYRING_SERVICE, KEYRING_BRAPI_USER)
         .map_err(|e| format!("Falha ao inicializar entrada no cofre de credenciais: {e}"))
@@ -240,6 +274,7 @@ fn brapi_keyring_entry() -> Result<keyring::Entry, String> {
 
 /// Salva ou atualiza o token da API brapi.dev no Gerenciador de Credenciais nativo do Windows.
 /// Se o token estiver vazio (ou só espaços), remove a credencial do cofre.
+#[cfg(not(target_os = "android"))]
 #[tauri::command]
 fn save_api_token(token: String) -> Result<(), String> {
     let trimmed = token.trim();
@@ -253,7 +288,15 @@ fn save_api_token(token: String) -> Result<(), String> {
         .map_err(|e| format!("Falha ao salvar token no cofre do sistema: {e}"))
 }
 
+/// No Android, retorna `Ok(())` sem erro para que o frontend use o armazenamento local isolado do dispositivo.
+#[cfg(target_os = "android")]
+#[tauri::command]
+fn save_api_token(_token: String) -> Result<(), String> {
+    Ok(())
+}
+
 /// Recupera o token da API brapi.dev do cofre nativo (retorna string vazia se não configurado).
+#[cfg(not(target_os = "android"))]
 #[tauri::command]
 fn get_api_token() -> Result<String, String> {
     let entry = brapi_keyring_entry()?;
@@ -264,7 +307,15 @@ fn get_api_token() -> Result<String, String> {
     }
 }
 
+/// No Android, retorna `""` sem erro para que o frontend leia automaticamente do armazenamento local isolado.
+#[cfg(target_os = "android")]
+#[tauri::command]
+fn get_api_token() -> Result<String, String> {
+    Ok(String::new())
+}
+
 /// Remove a credencial da API brapi.dev do cofre nativo (ignora se já não existir).
+#[cfg(not(target_os = "android"))]
 #[tauri::command]
 fn delete_api_token() -> Result<(), String> {
     let entry = brapi_keyring_entry()?;
@@ -272,6 +323,13 @@ fn delete_api_token() -> Result<(), String> {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(e) => Err(format!("Falha ao remover token do cofre do sistema: {e}")),
     }
+}
+
+/// No Android, retorna `Ok(())` sem erro (a remoção ocorre no armazenamento local isolado do dispositivo).
+#[cfg(target_os = "android")]
+#[tauri::command]
+fn delete_api_token() -> Result<(), String> {
+    Ok(())
 }
 
 /// Carrega o estado da carteira do disco (`app_data_dir()/portfolio-data.json`),
@@ -361,6 +419,7 @@ fn clear_portfolio_files(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 /// Verifica se a janela possui ao menos uma região interativa dentro dos limites de um monitor.
+#[cfg(not(target_os = "android"))]
 fn is_window_within_monitor(
     win_x: i32,
     win_y: i32,
@@ -392,6 +451,7 @@ fn is_window_within_monitor(
 
 /// Garante que a janela principal esteja dentro dos limites seguros de um monitor conectado.
 /// Quando `reveal` é `true`, desminimiza, exibe (`show`) e foca (`set_focus`) a janela.
+#[cfg(not(target_os = "android"))]
 fn ensure_safe_window_bounds(window: &tauri::WebviewWindow, reveal: bool) {
     let monitors = window.available_monitors().unwrap_or_default();
 
@@ -451,7 +511,8 @@ fn ensure_safe_window_bounds(window: &tauri::WebviewWindow, reveal: bool) {
     }
 }
 
-/// Constrói a janela `"main"` programaticamente com `data_directory` isolado e `visible(false)`.
+/// Constrói a janela `"main"` programaticamente no Desktop com `data_directory` isolado e `visible(false)`.
+#[cfg(not(target_os = "android"))]
 fn build_main_window(
     app: &tauri::App,
     data_dir: Option<&Path>,
@@ -480,9 +541,10 @@ fn build_main_window(
     builder.build()
 }
 
-/// Task de segurança de exibição (800ms) + watchdog de boot (3.5s):
+/// Task de segurança de exibição (800ms) + watchdog de boot (3.5s) no Desktop:
 /// - Após 800ms: garante que a janela seja exibida e focada mesmo que o frontend atrase o `show_main_window`.
 /// - Após 3.5s: se `frontend_ready` ainda não foi recebido, força um reload automático único do WebView.
+#[cfg(not(target_os = "android"))]
 fn spawn_startup_guards(app_handle: tauri::AppHandle) {
     let show_handle = app_handle.clone();
     tauri::async_runtime::spawn(async move {
@@ -513,6 +575,7 @@ fn spawn_startup_guards(app_handle: tauri::AppHandle) {
 /// Encerramento limpo e atômico no Windows: oculta imediatamente a janela principal,
 /// aguarda 50ms para flush pendente e solicita `app.exit(0)` para teardown limpo do WebView2
 /// (liberando o lock de `EBWebView` sem deixar processos zumbis `msedgewebview2.exe`).
+#[cfg(not(target_os = "android"))]
 fn trigger_clean_exit(window: &tauri::Window) {
     if EXITING.swap(true, Ordering::SeqCst) {
         return;
@@ -537,9 +600,9 @@ pub fn run() {
 
     let mut builder = tauri::Builder::default();
 
-    // Em release, Single Instance é o PRIMEIRO plugin registrado (impedindo duas instâncias instaladas
-    // sem colidir com sessões paralelas de `tauri dev`, que possuem `data_directory` isolado).
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    // Em release no Desktop, Single Instance é o PRIMEIRO plugin registrado (impedindo duas instâncias
+    // instaladas sem colidir com sessões paralelas de `tauri dev`, que possuem `data_directory` isolado).
+    #[cfg(not(target_os = "android"))]
     if !cfg!(debug_assertions) {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if EXITING.load(Ordering::SeqCst) {
@@ -551,7 +614,7 @@ pub fn run() {
         }));
     }
 
-    let app = match builder
+    builder = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .invoke_handler(tauri::generate_handler![
@@ -566,32 +629,46 @@ pub fn run() {
             clear_portfolio_files
         ])
         .setup(|app| {
-            let data_dir = resolve_webview_data_dir(app);
-            if let Some(ref dir) = data_dir {
-                let _ = fs::create_dir_all(dir);
-                purge_stale_webview_locks(dir);
+            #[cfg(not(target_os = "android"))]
+            {
+                let data_dir = resolve_webview_data_dir(app);
+                if let Some(ref dir) = data_dir {
+                    let _ = fs::create_dir_all(dir);
+                    purge_stale_webview_locks(dir);
+                }
+
+                let main_window = match build_main_window(app, data_dir.as_deref()) {
+                    Ok(win) => win,
+                    Err(first_err) => {
+                        eprintln!(
+                            "[MacroFolio] Primeira tentativa de criar WebView2 falhou ({first_err}); tentando limpeza e retry..."
+                        );
+                        std::thread::sleep(Duration::from_millis(250));
+                        if let Some(ref dir) = data_dir {
+                            purge_stale_webview_locks(dir);
+                        }
+                        build_main_window(app, data_dir.as_deref())?
+                    }
+                };
+
+                // Valida limites de tela mantendo a janela oculta até `show_main_window` ou safety-net de 800ms
+                ensure_safe_window_bounds(&main_window, false);
+                spawn_startup_guards(app.handle().clone());
             }
 
-            let main_window = match build_main_window(app, data_dir.as_deref()) {
-                Ok(win) => win,
-                Err(first_err) => {
-                    eprintln!(
-                        "[MacroFolio] Primeira tentativa de criar WebView2 falhou ({first_err}); tentando limpeza e retry..."
-                    );
-                    std::thread::sleep(Duration::from_millis(250));
-                    if let Some(ref dir) = data_dir {
-                        purge_stale_webview_locks(dir);
-                    }
-                    build_main_window(app, data_dir.as_deref())?
-                }
-            };
+            #[cfg(target_os = "android")]
+            {
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                    .background_color(Color(9, 13, 22, 255))
+                    .build()?;
+            }
 
-            // Valida limites de tela mantendo a janela oculta até `show_main_window` ou safety-net de 800ms
-            ensure_safe_window_bounds(&main_window, false);
-            spawn_startup_guards(app.handle().clone());
             Ok(())
-        })
-        .on_window_event(|window, event| {
+        });
+
+    #[cfg(not(target_os = "android"))]
+    {
+        builder = builder.on_window_event(|window, event| {
             if window.label() != "main" {
                 return;
             }
@@ -608,9 +685,10 @@ pub fn run() {
                 }
                 _ => {}
             }
-        })
-        .build(tauri::generate_context!())
-    {
+        });
+    }
+
+    let app = match builder.build(tauri::generate_context!()) {
         Ok(app) => app,
         Err(err) => {
             eprintln!("[MacroFolio] Falha crítica ao construir o aplicativo Tauri: {err}");

@@ -1,19 +1,28 @@
-import { isTauriRuntime } from './portfolioDb'
+import { isAndroidRuntime, isTauriRuntime } from './portfolioDb'
 
 /**
- * Isolated web-only fallback storage key (never merged into portfolio state or JSON backups).
+ * Isolated local storage key used on Web and Android devices (never merged into portfolio state or JSON backups).
  * On Windows Desktop (Tauri), tokens live exclusively in Windows Credential Manager via `keyring`.
  */
 export const WEB_ISOLATED_TOKEN_KEY = 'macrofolio_isolated_brapi_token_v1'
+
+export function isDesktopVaultRuntime(): boolean {
+  return isTauriRuntime() && !isAndroidRuntime()
+}
 
 export async function getSecureApiToken(): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const { invoke } = await import('@tauri-apps/api/core')
       const secret = await invoke<string>('get_api_token')
-      return typeof secret === 'string' ? secret.trim() : ''
+      const trimmed = typeof secret === 'string' ? secret.trim() : ''
+      if (trimmed || !isAndroidRuntime()) {
+        return trimmed
+      }
     } catch {
-      return ''
+      if (!isAndroidRuntime()) {
+        return ''
+      }
     }
   }
 
@@ -28,10 +37,19 @@ export async function getSecureApiToken(): Promise<string> {
 export async function saveSecureApiToken(token: string): Promise<void> {
   const trimmed = token.trim()
 
-  if (isTauriRuntime()) {
+  if (isDesktopVaultRuntime()) {
     const { invoke } = await import('@tauri-apps/api/core')
     await invoke('save_api_token', { token: trimmed })
     return
+  }
+
+  if (isTauriRuntime() && isAndroidRuntime()) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core')
+      await invoke('save_api_token', { token: trimmed })
+    } catch {
+      // Android Rust command is a no-op; continue to isolated device localStorage
+    }
   }
 
   try {
@@ -42,15 +60,24 @@ export async function saveSecureApiToken(token: string): Promise<void> {
       localStorage.removeItem(WEB_ISOLATED_TOKEN_KEY)
     }
   } catch {
-    // Ignore browser storage quota/security errors
+    // Ignore browser/WebView storage quota/security errors
   }
 }
 
 export async function deleteSecureApiToken(): Promise<void> {
-  if (isTauriRuntime()) {
+  if (isDesktopVaultRuntime()) {
     const { invoke } = await import('@tauri-apps/api/core')
     await invoke('delete_api_token')
     return
+  }
+
+  if (isTauriRuntime() && isAndroidRuntime()) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core')
+      await invoke('delete_api_token')
+    } catch {
+      // Ignore Android no-op errors
+    }
   }
 
   try {

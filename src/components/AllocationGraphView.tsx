@@ -673,7 +673,7 @@ function AllocationGraphCanvas(props: AllocationGraphViewProps) {
       <div
         id="portfolio-graph-canvas"
         style={{ backgroundColor: canvasBg }}
-        className="relative flex-1 min-h-[540px] w-full overflow-hidden"
+        className="relative flex-1 min-h-[calc(100dvh-165px)] w-full overflow-hidden md:min-h-[540px]"
       >
         <div className="absolute inset-0">
           <ReactFlow
@@ -683,6 +683,8 @@ function AllocationGraphCanvas(props: AllocationGraphViewProps) {
             nodesDraggable={false}
             nodesConnectable={false}
             elementsSelectable={true}
+            panOnDrag={true}
+            zoomOnPinch={true}
             defaultViewport={safeSavedViewport ?? undefined}
             fitView={!safeSavedViewport}
             fitViewOptions={{ padding: 0.08 }}
@@ -867,7 +869,7 @@ function AllocationGraphCanvas(props: AllocationGraphViewProps) {
                   : '1px solid rgba(15, 23, 42, 0.14)',
                 borderRadius: '12px',
               }}
-              className="!shadow-lg"
+              className="hidden md:block !shadow-lg"
               nodeColor={(node) => {
                 const payload = node.data as PortfolioFlowNode['data'] | undefined
                 if (!payload) return '#64748b'

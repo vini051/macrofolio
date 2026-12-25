@@ -50,6 +50,11 @@ export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 }
 
+export function isAndroidRuntime(): boolean {
+  if (typeof navigator === 'undefined') return false
+  return /Android/i.test(navigator.userAgent)
+}
+
 export function sanitizeGraphViewport(raw: unknown): GraphViewportState | null {
   if (!raw || typeof raw !== 'object') return null
   const candidate = raw as Record<string, unknown>
@@ -675,7 +680,7 @@ export interface ExportBackupResult {
   saved: boolean
   cancelled?: boolean
   filePath?: string
-  method: 'tauri' | 'fs_picker' | 'download'
+  method: 'tauri' | 'tauri_android_download' | 'web_share' | 'fs_picker' | 'download'
 }
 
 interface SaveFilePickerHandle {
@@ -702,9 +707,11 @@ export function buildPortfolioBackupJSON(state: PersistedPortfolioState): string
 
 /**
  * Exports full portfolio backup as JSON:
- * 1) Inside Tauri desktop (Windows): uses native "Save As" dialog + @tauri-apps/plugin-fs.
- * 2) In modern Chromium browsers: uses File System Access API (showSaveFilePicker) when available.
- * 3) Fallback: standard Blob download link.
+ * 1) Inside Tauri Desktop (Windows/macOS/Linux): uses native "Save As" dialog + @tauri-apps/plugin-fs.
+ * 2) Inside Tauri Android: writes directly to BaseDirectory.Download via @tauri-apps/plugin-fs,
+ *    with automatic fallback to Web Share API (navigator.share) and Blob download.
+ * 3) In modern Chromium browsers: uses File System Access API (showSaveFilePicker) when available.
+ * 4) Fallback: standard Blob download link.
  */
 export async function exportPortfolioBackupJSON(
   state: PersistedPortfolioState,
@@ -713,7 +720,50 @@ export async function exportPortfolioBackupJSON(
   const dateTag = new Date().toISOString().slice(0, 10)
   const defaultFilename = `macrofolio-backup-${dateTag}.json`
 
-  if (isTauriRuntime()) {
+  if (isTauriRuntime() && isAndroidRuntime()) {
+    try {
+      const { BaseDirectory, writeTextFile } = await import('@tauri-apps/plugin-fs')
+      await writeTextFile(defaultFilename, jsonContent, {
+        baseDir: BaseDirectory.Download,
+      })
+      return {
+        saved: true,
+        filePath: `Downloads/${defaultFilename}`,
+        method: 'tauri_android_download',
+      }
+    } catch {
+      // Fall through to Web Share API / Blob download if Android scoped storage restricts $DOWNLOAD
+    }
+
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+        const shareFile = new File([jsonContent], defaultFilename, {
+          type: 'application/json',
+        })
+        const canShareFiles =
+          typeof navigator.canShare !== 'function' ||
+          navigator.canShare({ files: [shareFile] })
+
+        if (canShareFiles) {
+          await navigator.share({
+            title: 'Backup da Carteira MacroFolio',
+            text: `Backup JSON MacroFolio (${dateTag})`,
+            files: [shareFile],
+          })
+          return {
+            saved: true,
+            filePath: defaultFilename,
+            method: 'web_share',
+          }
+        }
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return { saved: false, cancelled: true, method: 'web_share' }
+      }
+      // Fall through to standard Blob download
+    }
+  } else if (isTauriRuntime()) {
     const [{ save }, { writeTextFile }] = await Promise.all([
       import('@tauri-apps/plugin-dialog'),
       import('@tauri-apps/plugin-fs'),
@@ -792,11 +842,11 @@ export interface ImportBackupResult {
 }
 
 /**
- * Opens a native file dialog in Tauri (or reliable hidden file input on Web),
+ * Opens a native file dialog on Tauri Desktop (or native Android SAF / browser file picker via hidden input),
  * reads and validates the JSON backup, and returns the parsed portfolio state.
  */
 export async function importPortfolioBackupInteractive(): Promise<ImportBackupResult> {
-  if (isTauriRuntime()) {
+  if (isTauriRuntime() && !isAndroidRuntime()) {
     const [{ open }, { readTextFile }] = await Promise.all([
       import('@tauri-apps/plugin-dialog'),
       import('@tauri-apps/plugin-fs'),
@@ -822,7 +872,7 @@ export async function importPortfolioBackupInteractive(): Promise<ImportBackupRe
   return new Promise<ImportBackupResult>((resolve, reject) => {
     const input = document.createElement('input')
     input.type = 'file'
-    input.accept = '.json,application/json'
+    input.accept = '.json,application/json,text/plain'
     input.style.display = 'none'
     document.body.appendChild(input)
 

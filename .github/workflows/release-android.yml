@@ -1,0 +1,244 @@
+name: Release Android (Tauri v2)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Tag da release Android (ex.: v1.0.3-android). Se vazio, usa v<versão>-android.'
+        required: false
+        default: 'v1.0.3-android'
+        type: string
+
+jobs:
+  release-android:
+    name: Build & Publish Android APK
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Configure Android SDK & NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_ROOT" ]; then
+            echo "Android SDK não encontrado em $SDK_ROOT" >&2
+            exit 1
+          fi
+
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | head -n 1 || true)"
+          fi
+
+          if [ -n "$SDKMANAGER" ] && [ -x "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+          fi
+
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR="$(ls -d "$SDK_ROOT"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            if [ -n "$SDKMANAGER" ] && [ -x "$SDKMANAGER" ]; then
+              "$SDKMANAGER" --sdk_root="$SDK_ROOT" "ndk;27.2.12479018"
+              NDK_DIR="$SDK_ROOT/ndk/27.2.12479018"
+            else
+              echo "Android NDK não encontrado e sdkmanager indisponível." >&2
+              exit 1
+            fi
+          fi
+
+          BUILD_TOOLS_DIR="$SDK_ROOT/build-tools/34.0.0"
+          if [ ! -d "$BUILD_TOOLS_DIR" ]; then
+            BUILD_TOOLS_DIR="$(ls -d "$SDK_ROOT"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+
+          if [ -z "$BUILD_TOOLS_DIR" ] || [ ! -x "$BUILD_TOOLS_DIR/apksigner" ] || [ ! -x "$BUILD_TOOLS_DIR/zipalign" ]; then
+            echo "zipalign/apksigner não encontrados em $BUILD_TOOLS_DIR" >&2
+            exit 1
+          fi
+
+          {
+            echo "ANDROID_HOME=$SDK_ROOT"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT"
+            echo "NDK_HOME=$NDK_DIR"
+            echo "ANDROID_NDK_HOME=$NDK_DIR"
+            echo "BUILD_TOOLS_DIR=$BUILD_TOOLS_DIR"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "$SDK_ROOT/platform-tools"
+            echo "$BUILD_TOOLS_DIR"
+          } >> "$GITHUB_PATH"
+
+          echo "ANDROID_HOME=$SDK_ROOT"
+          echo "NDK_HOME=$NDK_DIR"
+          echo "BUILD_TOOLS_DIR=$BUILD_TOOLS_DIR"
+
+      - name: Install Rust stable with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: 'src-tauri -> target'
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build frontend bundle
+        run: npm run build
+
+      - name: Initialize Tauri Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d "src-tauri/gen/android" ]; then
+            npx tauri android init --ci --skip-targets-install
+          fi
+
+      - name: Ensure Android network permissions in AndroidManifest.xml
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          manifest_path = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
+          if not manifest_path.exists():
+              raise SystemExit(f"AndroidManifest.xml não encontrado em {manifest_path}")
+
+          text = manifest_path.read_text(encoding="utf-8")
+
+          if "android.permission.INTERNET" not in text:
+              text = re.sub(
+                  r"(<manifest\b[^>]*>)",
+                  r'\1\n    <uses-permission android:name="android.permission.INTERNET" />',
+                  text,
+                  count=1,
+              )
+
+          if "android:usesCleartextTraffic=" in text:
+              text = re.sub(
+                  r'android:usesCleartextTraffic="[^"]*"',
+                  'android:usesCleartextTraffic="true"',
+                  text,
+              )
+          else:
+              text = re.sub(
+                  r"<application\b",
+                  '<application android:usesCleartextTraffic="true"',
+                  text,
+                  count=1,
+              )
+
+          manifest_path.write_text(text, encoding="utf-8")
+          print(text)
+          PY
+
+      - name: Build Tauri Android APK (aarch64 + armv7)
+        run: npx tauri android build --apk --target aarch64 --target armv7 --ci
+
+      - name: Resolve release tag
+        id: release_meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          TAG="$(echo "${INPUT_VERSION:-}" | xargs)"
+          if [ -z "$TAG" ]; then
+            APP_VERSION="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+            TAG="v${APP_VERSION}-android"
+          fi
+          echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Release tag definida: $TAG"
+
+      - name: Align and sign Android APK
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.release_meta.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+
+          APK_ROOT="src-tauri/gen/android/app/build/outputs/apk"
+          echo "APKs gerados pelo Gradle:"
+          find "$APK_ROOT" -type f -name '*.apk' -print
+
+          RAW_APK="$(find "$APK_ROOT" -type f -name '*universal*release*.apk' | head -n 1 || true)"
+          if [ -z "$RAW_APK" ]; then
+            RAW_APK="$(find "$APK_ROOT" -type f -name '*arm64*release*.apk' | head -n 1 || true)"
+          fi
+          if [ -z "$RAW_APK" ]; then
+            RAW_APK="$(find "$APK_ROOT" -type f -name '*release*.apk' | head -n 1 || true)"
+          fi
+          if [ -z "$RAW_APK" ]; then
+            echo "Nenhum arquivo .apk de release encontrado em $APK_ROOT" >&2
+            exit 1
+          fi
+
+          mkdir -p release-artifacts
+          KEYSTORE_PATH="/tmp/macrofolio-debug.jks"
+          ALIGNED_APK="/tmp/macrofolio-aligned.apk"
+          SIGNED_APK="release-artifacts/MacroFolio_${RELEASE_TAG}_universal.apk"
+
+          rm -f "$KEYSTORE_PATH" "$ALIGNED_APK" "$SIGNED_APK"
+
+          keytool -genkeypair -v \
+            -keystore "$KEYSTORE_PATH" \
+            -storepass android \
+            -keypass android \
+            -alias macrofolio-debug \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=MacroFolio, OU=Mobile, O=MacroFolio, L=Sao Paulo, ST=SP, C=BR"
+
+          "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$RAW_APK" "$ALIGNED_APK"
+
+          "$BUILD_TOOLS_DIR/apksigner" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-key-alias macrofolio-debug \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose "$SIGNED_APK"
+          ls -lh "$SIGNED_APK"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release_meta.outputs.tag_name }}
+          name: MacroFolio Android ${{ steps.release_meta.outputs.tag_name }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-artifacts/*.apk
