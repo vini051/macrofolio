@@ -1,18 +1,51 @@
 import { isAndroidRuntime, isTauriRuntime } from './portfolioDb'
 
 /**
- * Isolated local storage keys used on Web and Android devices (never merged into portfolio state or JSON backups).
- * On Windows Desktop (Tauri), tokens live exclusively in Windows Credential Manager via `keyring`.
+ * Isolated local storage keys used ONLY in standalone Web browser previews
+ * (and cleaned up automatically after migration to Android Keystore on Android Tauri).
+ * - Windows Desktop (Tauri): Windows Credential Manager (`keyring`).
+ * - Android (Tauri): Android Keystore (AES-256-GCM hardware/OS-backed encryption).
  */
 export const WEB_ISOLATED_TOKEN_KEY = 'macrofolio_isolated_brapi_token_v1'
 export const GITHUB_ISOLATED_TOKEN_KEY = 'macrofolio_secure_github_token'
 
+export type SecureVaultKind = 'windows' | 'android' | 'web'
+
+export function getSecureVaultKind(): SecureVaultKind {
+  if (!isTauriRuntime()) return 'web'
+  return isAndroidRuntime() ? 'android' : 'windows'
+}
+
 export function isDesktopVaultRuntime(): boolean {
-  return isTauriRuntime() && !isAndroidRuntime()
+  return getSecureVaultKind() === 'windows'
+}
+
+export function isNativeVaultRuntime(): boolean {
+  return isTauriRuntime()
+}
+
+function readLegacyLocalToken(localStorageKey: string): string {
+  try {
+    if (typeof localStorage === 'undefined') return ''
+    return (localStorage.getItem(localStorageKey) ?? '').trim()
+  } catch {
+    return ''
+  }
+}
+
+function clearLegacyLocalToken(localStorageKey: string): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(localStorageKey)
+    }
+  } catch {
+    // Ignore storage removal errors
+  }
 }
 
 async function getTokenByCommands(
   tauriGetCommand: string,
+  tauriSaveCommand: string,
   localStorageKey: string,
 ): Promise<string> {
   if (isTauriRuntime()) {
@@ -20,22 +53,33 @@ async function getTokenByCommands(
       const { invoke } = await import('@tauri-apps/api/core')
       const secret = await invoke<string>(tauriGetCommand)
       const trimmed = typeof secret === 'string' ? secret.trim() : ''
-      if (trimmed || !isAndroidRuntime()) {
+      if (trimmed) {
+        if (isAndroidRuntime()) {
+          clearLegacyLocalToken(localStorageKey)
+        }
         return trimmed
       }
-    } catch {
-      if (!isAndroidRuntime()) {
-        return ''
+
+      // One-time transparent migration from legacy Android localStorage into Android Keystore
+      if (isAndroidRuntime()) {
+        const legacy = readLegacyLocalToken(localStorageKey)
+        if (legacy) {
+          try {
+            await invoke(tauriSaveCommand, { token: legacy })
+            clearLegacyLocalToken(localStorageKey)
+          } catch {
+            // Keep legacy value if Keystore write fails temporarily
+          }
+          return legacy
+        }
       }
+      return ''
+    } catch {
+      return isAndroidRuntime() ? readLegacyLocalToken(localStorageKey) : ''
     }
   }
 
-  try {
-    if (typeof localStorage === 'undefined') return ''
-    return (localStorage.getItem(localStorageKey) ?? '').trim()
-  } catch {
-    return ''
-  }
+  return readLegacyLocalToken(localStorageKey)
 }
 
 async function saveTokenByCommands(
@@ -45,19 +89,11 @@ async function saveTokenByCommands(
 ): Promise<void> {
   const trimmed = token.trim()
 
-  if (isDesktopVaultRuntime()) {
+  if (isTauriRuntime()) {
     const { invoke } = await import('@tauri-apps/api/core')
     await invoke(tauriSaveCommand, { token: trimmed })
+    clearLegacyLocalToken(localStorageKey)
     return
-  }
-
-  if (isTauriRuntime() && isAndroidRuntime()) {
-    try {
-      const { invoke } = await import('@tauri-apps/api/core')
-      await invoke(tauriSaveCommand, { token: trimmed })
-    } catch {
-      // Android Rust command is a no-op; continue to isolated device localStorage
-    }
   }
 
   try {
@@ -76,32 +112,18 @@ async function deleteTokenByCommands(
   tauriDeleteCommand: string,
   localStorageKey: string,
 ): Promise<void> {
-  if (isDesktopVaultRuntime()) {
+  if (isTauriRuntime()) {
     const { invoke } = await import('@tauri-apps/api/core')
     await invoke(tauriDeleteCommand)
+    clearLegacyLocalToken(localStorageKey)
     return
   }
 
-  if (isTauriRuntime() && isAndroidRuntime()) {
-    try {
-      const { invoke } = await import('@tauri-apps/api/core')
-      await invoke(tauriDeleteCommand)
-    } catch {
-      // Ignore Android no-op errors
-    }
-  }
-
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.removeItem(localStorageKey)
-    }
-  } catch {
-    // Ignore storage removal errors
-  }
+  clearLegacyLocalToken(localStorageKey)
 }
 
 export async function getSecureApiToken(): Promise<string> {
-  return getTokenByCommands('get_api_token', WEB_ISOLATED_TOKEN_KEY)
+  return getTokenByCommands('get_api_token', 'save_api_token', WEB_ISOLATED_TOKEN_KEY)
 }
 
 export async function saveSecureApiToken(token: string): Promise<void> {
@@ -113,7 +135,7 @@ export async function deleteSecureApiToken(): Promise<void> {
 }
 
 export async function getSecureGithubToken(): Promise<string> {
-  return getTokenByCommands('get_github_token', GITHUB_ISOLATED_TOKEN_KEY)
+  return getTokenByCommands('get_github_token', 'save_github_token', GITHUB_ISOLATED_TOKEN_KEY)
 }
 
 export async function saveSecureGithubToken(token: string): Promise<void> {

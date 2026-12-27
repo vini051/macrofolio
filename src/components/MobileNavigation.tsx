@@ -21,7 +21,6 @@ import { MaskedValue } from '../context/PrivacyContext'
 import { formatBRL } from '../engine/decimal'
 import type { VaultSyncStatus } from '../services/githubVaultSync'
 import type { ActiveWorkspaceTab } from '../types/portfolio'
-import { CloudSyncButton } from './CloudSyncButton'
 
 export type MobileTab = 'portfolio' | 'contributions' | 'dashboard' | 'settings'
 
@@ -72,12 +71,27 @@ const PORTFOLIO_VIEW_OPTIONS: Array<{
 
 const MOBILE_SYNC_STATUS_LABEL: Record<VaultSyncStatus, string> = {
   unconfigured: 'Configurar',
-  syncing: 'Sincronizando...',
+  syncing: 'Sincronizando',
   synced: 'OK',
   ready_initial: '1º Envio',
   pending_local: 'Pendente',
-  conflict: 'Divergência',
+  conflict: 'Conflito',
   error: 'Erro',
+}
+
+function buildMobileSyncTitle(
+  status: VaultSyncStatus,
+  lastSyncedAt: string | null,
+  syncError: string | null,
+): string {
+  if (status === 'error' && syncError) return `Erro de sincronização: ${syncError}`
+  if (status === 'synced' && lastSyncedAt) {
+    const d = new Date(lastSyncedAt)
+    if (!Number.isNaN(d.getTime())) {
+      return `Sincronizado às ${d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`
+    }
+  }
+  return `GitHub Vault Sync (${MOBILE_SYNC_STATUS_LABEL[status]})`
 }
 
 export function MobileHeader({
@@ -160,19 +174,25 @@ export function MobileHeader({
             </div>
           </div>
 
-          {/* Right: 1-tap GitHub Vault Sync + Mini Hamburger Menu Trigger + Dismissible Tooltip + Popover */}
+          {/* Right: 1-tap Atualizar Cotações + Mini Hamburger Menu Trigger + Dismissible Tooltip + Popover */}
           <div className="relative flex shrink-0 items-center gap-1.5">
-            <CloudSyncButton
-              compact
-              status={syncStatus}
-              lastSyncedAt={lastSyncedAt}
-              lastError={syncError}
+            <button
+              id="btn-mobile-sync-quotes"
+              type="button"
+              disabled={isSyncingQuotes}
+              title="Atualizar Cotações"
+              aria-label="Atualizar Cotações"
               onClick={() => {
                 if (menuOpen) onCloseMenu()
                 if (showGraphHint) onDismissGraphHint()
-                onCloudSyncClick()
+                onSyncQuotes()
               }}
-            />
+              className="flex h-9 w-9 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] text-emerald-600 transition hover:border-emerald-500/45 active:scale-95 disabled:opacity-60 dark:text-emerald-400"
+            >
+              <RefreshCw
+                className={`h-4 w-4 ${isSyncingQuotes ? 'animate-spin' : ''}`}
+              />
+            </button>
 
             <button
               id="btn-mobile-menu"
@@ -278,6 +298,7 @@ export function MobileHeader({
                     type="button"
                     role="menuitem"
                     disabled={syncStatus === 'syncing'}
+                    title={buildMobileSyncTitle(syncStatus, lastSyncedAt, syncError)}
                     onClick={() => {
                       onCloseMenu()
                       onCloudSyncClick()
@@ -291,9 +312,13 @@ export function MobileHeader({
                             ? 'text-amber-500'
                             : syncStatus === 'synced'
                               ? 'text-emerald-500'
-                              : syncStatus === 'syncing' || syncStatus === 'pending_local'
-                                ? 'text-sky-500'
-                                : 'text-[var(--text-secondary)]'
+                              : syncStatus === 'error'
+                                ? 'text-rose-500'
+                                : syncStatus === 'syncing' ||
+                                    syncStatus === 'pending_local' ||
+                                    syncStatus === 'ready_initial'
+                                  ? 'text-sky-500'
+                                  : 'text-[var(--text-secondary)]'
                         }`}
                       />
                       <span>GitHub Vault Sync</span>
@@ -304,32 +329,17 @@ export function MobileHeader({
                           ? 'bg-amber-500/20 text-amber-600 dark:text-amber-300'
                           : syncStatus === 'synced'
                             ? 'bg-emerald-500/20 text-emerald-600 dark:text-emerald-300'
-                            : syncStatus === 'pending_local' || syncStatus === 'syncing'
-                              ? 'bg-sky-500/20 text-sky-600 dark:text-sky-300'
-                              : 'bg-slate-500/15 text-[var(--text-muted)]'
+                            : syncStatus === 'error'
+                              ? 'bg-rose-500/20 text-rose-600 dark:text-rose-300'
+                              : syncStatus === 'pending_local' ||
+                                  syncStatus === 'syncing' ||
+                                  syncStatus === 'ready_initial'
+                                ? 'bg-sky-500/20 text-sky-600 dark:text-sky-300'
+                                : 'bg-slate-500/15 text-[var(--text-muted)]'
                       }`}
                     >
                       {MOBILE_SYNC_STATUS_LABEL[syncStatus]}
                     </span>
-                  </button>
-
-                  <button
-                    id="mobile-menu-sync-quotes"
-                    type="button"
-                    role="menuitem"
-                    disabled={isSyncingQuotes}
-                    onClick={() => {
-                      onSyncQuotes()
-                      onCloseMenu()
-                    }}
-                    className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs font-semibold text-[var(--text-primary)] transition hover:bg-[var(--bg-surface-hover)] disabled:opacity-60"
-                  >
-                    <RefreshCw
-                      className={`h-4 w-4 shrink-0 text-emerald-500 ${
-                        isSyncingQuotes ? 'animate-spin' : ''
-                      }`}
-                    />
-                    <span>{isSyncingQuotes ? 'Atualizando...' : 'Atualizar Cotações'}</span>
                   </button>
 
                   <button

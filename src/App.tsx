@@ -97,7 +97,7 @@ import {
 import {
   getSecureApiToken,
   getSecureGithubToken,
-  isDesktopVaultRuntime,
+  getSecureVaultKind,
   saveSecureApiToken,
   saveSecureGithubToken,
 } from './storage/secureVault'
@@ -598,11 +598,14 @@ export function App() {
       try {
         await saveSecureApiToken(trimmed)
         setBrapiToken(trimmed)
+        const vaultKind = getSecureVaultKind()
         showToast(
           trimmed
-            ? isDesktopVaultRuntime()
+            ? vaultKind === 'windows'
               ? 'Token salvo no Gerenciador de Credenciais do Windows!'
-              : 'Token salvo com segurança no armazenamento isolado do dispositivo.'
+              : vaultKind === 'android'
+                ? 'Token salvo com criptografia no Android Keystore!'
+                : 'Token salvo com segurança no armazenamento isolado local.'
             : 'Token removido do cofre de credenciais.',
           'success',
         )
@@ -638,11 +641,14 @@ export function App() {
         setSyncStatus(nextStatus)
         setSyncError(null)
 
+        const vaultKind = getSecureVaultKind()
         showToast(
           trimmed
-            ? isDesktopVaultRuntime()
+            ? vaultKind === 'windows'
               ? 'Token GitHub Vault salvo no Gerenciador de Credenciais do Windows!'
-              : 'Token GitHub Vault salvo com segurança no armazenamento isolado do dispositivo.'
+              : vaultKind === 'android'
+                ? 'Token GitHub Vault salvo com criptografia no Android Keystore!'
+                : 'Token GitHub Vault salvo com segurança no armazenamento isolado local.'
             : 'Token GitHub Vault removido do cofre de credenciais.',
           'success',
         )
@@ -2127,7 +2133,7 @@ export function App() {
                 <SettingsPanelContent
                   settings={state.settings}
                   brapiToken={brapiToken}
-                  isDesktopVault={isDesktopVaultRuntime()}
+                  vaultKind={getSecureVaultKind()}
                   githubVault={githubVaultBridge}
                   onUpdateSettings={updateSettings}
                   onSaveApiToken={handleSaveApiToken}
@@ -2368,7 +2374,7 @@ export function App() {
         open={settingsOpen}
         settings={state.settings}
         brapiToken={brapiToken}
-        isDesktopVault={isDesktopVaultRuntime()}
+        vaultKind={getSecureVaultKind()}
         githubVault={githubVaultBridge}
         onClose={() => setSettingsOpen(false)}
         onUpdateSettings={updateSettings}

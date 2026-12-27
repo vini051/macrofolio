@@ -1,3 +1,5 @@
+mod android_keystore;
+
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -39,9 +41,7 @@ const PORTFOLIO_TMP_FILE: &str = "portfolio-data.json.tmp";
 
 #[cfg(not(target_os = "android"))]
 const KEYRING_SERVICE: &str = "com.macrofolio.desktop";
-#[cfg(not(target_os = "android"))]
 const KEYRING_BRAPI_USER: &str = "brapi_token";
-#[cfg(not(target_os = "android"))]
 const KEYRING_GITHUB_USER: &str = "github_vault_token";
 
 const GITHUB_USER_AGENT: &str = "MacroFolio-App";
@@ -319,11 +319,11 @@ fn save_api_token(token: String) -> Result<(), String> {
     save_keyring_secret(KEYRING_BRAPI_USER, &token)
 }
 
-/// No Android, retorna `Ok(())` sem erro para que o frontend use o armazenamento local isolado do dispositivo.
+/// Salva ou atualiza o token da API brapi.dev criptografado no Android Keystore nativo.
 #[cfg(target_os = "android")]
 #[tauri::command]
-fn save_api_token(_token: String) -> Result<(), String> {
-    Ok(())
+fn save_api_token(token: String) -> Result<(), String> {
+    android_keystore::save_secret(KEYRING_BRAPI_USER, &token)
 }
 
 /// Recupera o token da API brapi.dev do cofre nativo (retorna string vazia se não configurado).
@@ -333,11 +333,11 @@ fn get_api_token() -> Result<String, String> {
     get_keyring_secret(KEYRING_BRAPI_USER)
 }
 
-/// No Android, retorna `""` sem erro para que o frontend leia automaticamente do armazenamento local isolado.
+/// Recupera o token da API brapi.dev descriptografado do Android Keystore nativo.
 #[cfg(target_os = "android")]
 #[tauri::command]
 fn get_api_token() -> Result<String, String> {
-    Ok(String::new())
+    android_keystore::get_secret(KEYRING_BRAPI_USER)
 }
 
 /// Remove a credencial da API brapi.dev do cofre nativo (ignora se já não existir).
@@ -347,11 +347,11 @@ fn delete_api_token() -> Result<(), String> {
     delete_keyring_secret(KEYRING_BRAPI_USER)
 }
 
-/// No Android, retorna `Ok(())` sem erro (a remoção ocorre no armazenamento local isolado do dispositivo).
+/// Remove o token da API brapi.dev do cofre criptografado Android Keystore.
 #[cfg(target_os = "android")]
 #[tauri::command]
 fn delete_api_token() -> Result<(), String> {
-    Ok(())
+    android_keystore::delete_secret(KEYRING_BRAPI_USER)
 }
 
 /// Salva ou atualiza o Personal Access Token (PAT) do GitHub Vault no Gerenciador de Credenciais nativo.
@@ -361,11 +361,11 @@ fn save_github_token(token: String) -> Result<(), String> {
     save_keyring_secret(KEYRING_GITHUB_USER, &token)
 }
 
-/// No Android, retorna `Ok(())` sem erro para que o frontend utilize `macrofolio_secure_github_token`.
+/// Salva ou atualiza o Personal Access Token (PAT) do GitHub Vault criptografado no Android Keystore nativo.
 #[cfg(target_os = "android")]
 #[tauri::command]
-fn save_github_token(_token: String) -> Result<(), String> {
-    Ok(())
+fn save_github_token(token: String) -> Result<(), String> {
+    android_keystore::save_secret(KEYRING_GITHUB_USER, &token)
 }
 
 /// Recupera o Personal Access Token do GitHub Vault do cofre nativo (retorna string vazia se não configurado).
@@ -375,11 +375,11 @@ fn get_github_token() -> Result<String, String> {
     get_keyring_secret(KEYRING_GITHUB_USER)
 }
 
-/// No Android, retorna `""` sem erro para que o frontend leia `macrofolio_secure_github_token`.
+/// Recupera o Personal Access Token do GitHub Vault descriptografado do Android Keystore nativo.
 #[cfg(target_os = "android")]
 #[tauri::command]
 fn get_github_token() -> Result<String, String> {
-    Ok(String::new())
+    android_keystore::get_secret(KEYRING_GITHUB_USER)
 }
 
 /// Remove o Personal Access Token do GitHub Vault do cofre nativo (ignora se já não existir).
@@ -389,11 +389,11 @@ fn delete_github_token() -> Result<(), String> {
     delete_keyring_secret(KEYRING_GITHUB_USER)
 }
 
-/// No Android, retorna `Ok(())` sem erro.
+/// Remove o Personal Access Token do GitHub Vault do cofre criptografado Android Keystore.
 #[cfg(target_os = "android")]
 #[tauri::command]
 fn delete_github_token() -> Result<(), String> {
-    Ok(())
+    android_keystore::delete_secret(KEYRING_GITHUB_USER)
 }
 
 #[derive(Debug, Serialize)]

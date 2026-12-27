@@ -25,6 +25,7 @@ import type {
   GitHubVaultConfig,
   VaultSyncStatus,
 } from '../services/githubVaultSync'
+import type { SecureVaultKind } from '../storage/secureVault'
 import type { PortfolioSettings, TargetLockMode } from '../types/portfolio'
 
 export interface GitHubVaultSettingsBridge {
@@ -47,7 +48,7 @@ export interface GitHubVaultSettingsBridge {
 export interface SettingsPanelContentProps {
   settings: PortfolioSettings
   brapiToken: string
-  isDesktopVault: boolean
+  vaultKind: SecureVaultKind
   githubVault: GitHubVaultSettingsBridge
   onUpdateSettings: (patch: Partial<PortfolioSettings>) => void
   onSaveApiToken: (token: string) => Promise<void>
@@ -64,6 +65,20 @@ export interface SettingsPanelContentProps {
     onSyncQuotes: () => void
     onManualUsdBrlChange: (rate: number) => void
   }
+}
+
+const VAULT_BADGE_LABEL: Record<SecureVaultKind, string> = {
+  windows: 'No Cofre Windows',
+  android: 'No Cofre Android',
+  web: 'Salvo isoladamente',
+}
+
+const VAULT_SECURITY_NOTE: Record<SecureVaultKind, string> = {
+  windows:
+    'Armazenado de forma criptografada no Gerenciador de Credenciais nativo do Windows. Nunca é exportado no backup .json nem apagado ao importar ou zerar a carteira.',
+  android:
+    'Armazenado de forma criptografada no Android Keystore nativo do dispositivo. Nunca é exportado no backup .json nem apagado ao importar ou zerar a carteira.',
+  web: 'Isolado do estado da carteira no navegador e nunca incluído no backup .json nem apagado ao importar ou zerar a carteira.',
 }
 
 const SYNC_STATUS_BADGE: Record<
@@ -103,7 +118,7 @@ const SYNC_STATUS_BADGE: Record<
 export function SettingsPanelContent({
   settings,
   brapiToken,
-  isDesktopVault,
+  vaultKind,
   githubVault,
   onUpdateSettings,
   onSaveApiToken,
@@ -444,7 +459,7 @@ export function SettingsPanelContent({
           {brapiToken && (
             <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
               <ShieldCheck className="h-3 w-3" />
-              {isDesktopVault ? 'No Cofre Windows' : 'Salvo isoladamente'}
+              {VAULT_BADGE_LABEL[vaultKind]}
             </span>
           )}
         </div>
@@ -503,9 +518,7 @@ export function SettingsPanelContent({
         </div>
 
         <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--text-secondary)]">
-          {isDesktopVault
-            ? 'Armazenado de forma criptografada no Gerenciador de Credenciais nativo do Windows. Nunca é exportado no backup .json nem apagado ao importar ou zerar a carteira.'
-            : 'Isolado do estado da carteira no dispositivo e nunca incluído no backup .json nem apagado ao importar ou zerar a carteira.'}
+          {VAULT_SECURITY_NOTE[vaultKind]}
         </p>
       </div>
 
@@ -615,7 +628,7 @@ export function SettingsPanelContent({
               {githubVault.githubToken && (
                 <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300">
                   <ShieldCheck className="h-3 w-3" />
-                  {isDesktopVault ? 'No Cofre Windows' : 'Salvo isoladamente'}
+                  {VAULT_BADGE_LABEL[vaultKind]}
                 </span>
               )}
             </div>
@@ -871,7 +884,7 @@ interface SettingsModalProps {
   open: boolean
   settings: PortfolioSettings
   brapiToken: string
-  isDesktopVault: boolean
+  vaultKind: SecureVaultKind
   githubVault: GitHubVaultSettingsBridge
   onClose: () => void
   onUpdateSettings: (patch: Partial<PortfolioSettings>) => void
@@ -886,7 +899,7 @@ export function SettingsModal({
   open,
   settings,
   brapiToken,
-  isDesktopVault,
+  vaultKind,
   githubVault,
   onClose,
   onUpdateSettings,
@@ -930,7 +943,7 @@ export function SettingsModal({
         <SettingsPanelContent
           settings={settings}
           brapiToken={brapiToken}
-          isDesktopVault={isDesktopVault}
+          vaultKind={vaultKind}
           githubVault={githubVault}
           onUpdateSettings={onUpdateSettings}
           onSaveApiToken={onSaveApiToken}

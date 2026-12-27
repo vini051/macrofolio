@@ -19,7 +19,9 @@ import {
 import {
   deleteSecureApiToken,
   getSecureApiToken,
+  getSecureVaultKind,
   isDesktopVaultRuntime,
+  isNativeVaultRuntime,
   saveSecureApiToken,
   WEB_ISOLATED_TOKEN_KEY,
 } from '../secureVault'
@@ -226,7 +228,7 @@ describe('portfolioDb hydration, sanitization & credential isolation', () => {
     expect(await getSecureApiToken()).toBe('')
   })
 
-  it('distinguishes Android WebView from Windows Desktop for isolated token storage', () => {
+  it('distinguishes Android Keystore, Windows Credential Manager, and Web fallback', () => {
     const originalNavigator = globalThis.navigator
     const originalWindow = globalThis.window
     try {
@@ -243,6 +245,8 @@ describe('portfolioDb hydration, sanitization & credential isolation', () => {
       })
       expect(isAndroidRuntime()).toBe(true)
       expect(isDesktopVaultRuntime()).toBe(false)
+      expect(isNativeVaultRuntime()).toBe(true)
+      expect(getSecureVaultKind()).toBe('android')
 
       Object.defineProperty(globalThis, 'navigator', {
         value: { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
@@ -251,6 +255,16 @@ describe('portfolioDb hydration, sanitization & credential isolation', () => {
       })
       expect(isAndroidRuntime()).toBe(false)
       expect(isDesktopVaultRuntime()).toBe(true)
+      expect(isNativeVaultRuntime()).toBe(true)
+      expect(getSecureVaultKind()).toBe('windows')
+
+      Object.defineProperty(globalThis, 'window', {
+        value: {},
+        configurable: true,
+        writable: true,
+      })
+      expect(isNativeVaultRuntime()).toBe(false)
+      expect(getSecureVaultKind()).toBe('web')
     } finally {
       Object.defineProperty(globalThis, 'navigator', {
         value: originalNavigator,
