@@ -1,9 +1,15 @@
 import {
+  AlertCircle,
+  CheckCircle2,
+  Cloud,
+  CloudDownload,
+  CloudUpload,
   Download,
   Eye,
   EyeOff,
   KeyRound,
   Moon,
+  PlugZap,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
@@ -13,14 +19,36 @@ import {
   X,
 } from 'lucide-react'
 import { useState } from 'react'
-import { usePrivacy } from '../context/PrivacyContext'
+import { usePrivacy } from '../context/privacy'
 import { parseLocaleNumber } from '../engine/decimal'
+import type {
+  GitHubVaultConfig,
+  VaultSyncStatus,
+} from '../services/githubVaultSync'
 import type { PortfolioSettings, TargetLockMode } from '../types/portfolio'
+
+export interface GitHubVaultSettingsBridge {
+  config: GitHubVaultConfig
+  githubToken: string
+  syncStatus: VaultSyncStatus
+  lastSyncedAt: string | null
+  lastSyncedSha: string | null
+  syncError: string | null
+  onUpdateConfig: (patch: Partial<GitHubVaultConfig>) => void
+  onSaveGithubToken: (token: string) => Promise<void>
+  onTestConnection: (
+    config: GitHubVaultConfig,
+    token: string,
+  ) => Promise<{ ok: boolean; message: string }>
+  onManualPush: (configOverride?: GitHubVaultConfig, tokenOverride?: string) => Promise<void>
+  onManualPull: (configOverride?: GitHubVaultConfig, tokenOverride?: string) => Promise<void>
+}
 
 export interface SettingsPanelContentProps {
   settings: PortfolioSettings
   brapiToken: string
   isDesktopVault: boolean
+  githubVault: GitHubVaultSettingsBridge
   onUpdateSettings: (patch: Partial<PortfolioSettings>) => void
   onSaveApiToken: (token: string) => Promise<void>
   onExportBackup: () => Promise<void>
@@ -38,10 +66,45 @@ export interface SettingsPanelContentProps {
   }
 }
 
+const SYNC_STATUS_BADGE: Record<
+  VaultSyncStatus,
+  { label: string; className: string }
+> = {
+  unconfigured: {
+    label: 'Não configurado',
+    className: 'bg-slate-500/15 text-[var(--text-muted)]',
+  },
+  syncing: {
+    label: 'Sincronizando...',
+    className: 'bg-sky-500/15 text-sky-600 dark:text-sky-300',
+  },
+  synced: {
+    label: 'Sincronizado',
+    className: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
+  },
+  ready_initial: {
+    label: 'Pronto para 1º envio',
+    className: 'bg-sky-500/15 text-sky-600 dark:text-sky-300',
+  },
+  pending_local: {
+    label: 'Alterações pendentes',
+    className: 'bg-sky-500/15 text-sky-600 dark:text-sky-300',
+  },
+  conflict: {
+    label: 'Divergência pendente',
+    className: 'bg-amber-500/20 text-amber-700 dark:text-amber-300',
+  },
+  error: {
+    label: 'Erro de sync',
+    className: 'bg-rose-500/15 text-rose-600 dark:text-rose-300',
+  },
+}
+
 export function SettingsPanelContent({
   settings,
   brapiToken,
   isDesktopVault,
+  githubVault,
   onUpdateSettings,
   onSaveApiToken,
   onExportBackup,
@@ -53,13 +116,23 @@ export function SettingsPanelContent({
 }: SettingsPanelContentProps) {
   const { isPrivacyMode, togglePrivacyMode } = usePrivacy()
   const [confirmSample, setConfirmSample] = useState(false)
-  const [busyAction, setBusyAction] = useState<'export' | 'import' | 'token' | null>(null)
+  const [busyAction, setBusyAction] = useState<
+    'export' | 'import' | 'token' | 'gh_token' | 'gh_test' | 'gh_push' | 'gh_pull' | null
+  >(null)
   const [tokenDraftOverride, setTokenDraftOverride] = useState<string | null>(null)
   const [showToken, setShowToken] = useState(false)
+  const [ghTokenDraftOverride, setGhTokenDraftOverride] = useState<string | null>(null)
+  const [showGhToken, setShowGhToken] = useState(false)
+  const [ghTestResult, setGhTestResult] = useState<{ ok: boolean; message: string } | null>(
+    null,
+  )
   const [fxDraftOverride, setFxDraftOverride] = useState<string | null>(null)
 
   const tokenDraft = tokenDraftOverride ?? brapiToken
   const tokenDirty = tokenDraft.trim() !== brapiToken.trim()
+
+  const ghTokenDraft = ghTokenDraftOverride ?? githubVault.githubToken
+  const ghTokenDirty = ghTokenDraft.trim() !== githubVault.githubToken.trim()
 
   const handleSaveToken = async () => {
     if (busyAction) return
@@ -79,6 +152,84 @@ export function SettingsPanelContent({
       await onSaveApiToken('')
       setTokenDraftOverride(null)
       setShowToken(false)
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleSaveGithubToken = async () => {
+    if (busyAction) return
+    setBusyAction('gh_token')
+    try {
+      await githubVault.onSaveGithubToken(ghTokenDraft)
+      setGhTokenDraftOverride(null)
+      setGhTestResult(null)
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleClearGithubToken = async () => {
+    if (busyAction) return
+    setBusyAction('gh_token')
+    try {
+      await githubVault.onSaveGithubToken('')
+      setGhTokenDraftOverride(null)
+      setShowGhToken(false)
+      setGhTestResult(null)
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleTestGithubConnection = async () => {
+    if (busyAction) return
+    setBusyAction('gh_test')
+    setGhTestResult(null)
+    try {
+      if (ghTokenDirty && ghTokenDraft.trim()) {
+        await githubVault.onSaveGithubToken(ghTokenDraft)
+        setGhTokenDraftOverride(null)
+      }
+      const result = await githubVault.onTestConnection(
+        githubVault.config,
+        ghTokenDraft.trim() || githubVault.githubToken,
+      )
+      setGhTestResult(result)
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleGithubManualPush = async () => {
+    if (busyAction) return
+    setBusyAction('gh_push')
+    try {
+      if (ghTokenDirty && ghTokenDraft.trim()) {
+        await githubVault.onSaveGithubToken(ghTokenDraft)
+        setGhTokenDraftOverride(null)
+      }
+      await githubVault.onManualPush(
+        githubVault.config,
+        ghTokenDraft.trim() || githubVault.githubToken,
+      )
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleGithubManualPull = async () => {
+    if (busyAction) return
+    setBusyAction('gh_pull')
+    try {
+      if (ghTokenDirty && ghTokenDraft.trim()) {
+        await githubVault.onSaveGithubToken(ghTokenDraft)
+        setGhTokenDraftOverride(null)
+      }
+      await githubVault.onManualPull(
+        githubVault.config,
+        ghTokenDraft.trim() || githubVault.githubToken,
+      )
     } finally {
       setBusyAction(null)
     }
@@ -113,6 +264,8 @@ export function SettingsPanelContent({
     }
     setFxDraftOverride(null)
   }
+
+  const syncBadge = SYNC_STATUS_BADGE[githubVault.syncStatus]
 
   return (
     <div className="space-y-5">
@@ -356,6 +509,281 @@ export function SettingsPanelContent({
         </p>
       </div>
 
+      {/* GitHub Vault Cloud Sync (Windows & Android) */}
+      <div
+        id="github-vault-settings"
+        className="rounded-xl border border-sky-500/30 bg-sky-500/5 p-3.5 space-y-3"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+            <Cloud className="h-4 w-4 text-sky-500" />
+            <span>Sincronização GitHub Vault (Windows &amp; Android)</span>
+          </div>
+          <span
+            className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-semibold ${syncBadge.className}`}
+          >
+            {syncBadge.label}
+          </span>
+        </div>
+
+        <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
+          Sincronize a carteira diretamente com um repositório privado seu no GitHub (sem
+          servidores intermediários). Use um Fine-Grained PAT com permissão mínima{' '}
+          <strong className="font-semibold text-[var(--text-primary)]">
+            Contents: Read and write
+          </strong>
+          .
+        </p>
+
+        <div className="space-y-2.5">
+          <div>
+            <label
+              htmlFor="input-gh-vault-repo"
+              className="mb-1 block text-[11px] font-semibold text-[var(--text-primary)]"
+            >
+              Repositório (owner/repo)
+            </label>
+            <input
+              id="input-gh-vault-repo"
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              value={githubVault.config.repoFullName}
+              onChange={(e) => {
+                setGhTestResult(null)
+                githubVault.onUpdateConfig({ repoFullName: e.target.value })
+              }}
+              placeholder="usuario/macrofolio-vault"
+              className="h-9 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-3 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-sky-500"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <div>
+              <label
+                htmlFor="input-gh-vault-branch"
+                className="mb-1 block text-[11px] font-semibold text-[var(--text-primary)]"
+              >
+                Branch
+              </label>
+              <input
+                id="input-gh-vault-branch"
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                value={githubVault.config.branch}
+                onChange={(e) => {
+                  setGhTestResult(null)
+                  githubVault.onUpdateConfig({ branch: e.target.value })
+                }}
+                placeholder="main"
+                className="h-9 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-3 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-sky-500"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="input-gh-vault-path"
+                className="mb-1 block text-[11px] font-semibold text-[var(--text-primary)]"
+              >
+                Caminho do arquivo
+              </label>
+              <input
+                id="input-gh-vault-path"
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                value={githubVault.config.filePath}
+                onChange={(e) => {
+                  setGhTestResult(null)
+                  githubVault.onUpdateConfig({ filePath: e.target.value })
+                }}
+                placeholder="macrofolio-vault.json"
+                className="h-9 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-3 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-sky-500"
+              />
+            </div>
+          </div>
+
+          <div>
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <label
+                htmlFor="input-gh-vault-token"
+                className="text-[11px] font-semibold text-[var(--text-primary)]"
+              >
+                Fine-Grained Token (PAT)
+              </label>
+              {githubVault.githubToken && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300">
+                  <ShieldCheck className="h-3 w-3" />
+                  {isDesktopVault ? 'No Cofre Windows' : 'Salvo isoladamente'}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <div className="relative flex-1">
+                <input
+                  id="input-gh-vault-token"
+                  type={showGhToken ? 'text' : 'password'}
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={ghTokenDraft}
+                  onChange={(e) => setGhTokenDraftOverride(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && ghTokenDirty) {
+                      e.preventDefault()
+                      void handleSaveGithubToken()
+                    }
+                  }}
+                  placeholder="github_pat_..."
+                  className="h-9 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] py-1.5 pr-9 pl-3 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-sky-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowGhToken((prev) => !prev)}
+                  title={showGhToken ? 'Ocultar token GitHub' : 'Mostrar token GitHub'}
+                  aria-label={showGhToken ? 'Ocultar token GitHub' : 'Mostrar token GitHub'}
+                  className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-1 text-[var(--text-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+                >
+                  {showGhToken ? (
+                    <EyeOff className="h-3.5 w-3.5" />
+                  ) : (
+                    <Eye className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              </div>
+
+              <button
+                id="btn-save-gh-token"
+                type="button"
+                disabled={busyAction !== null || !ghTokenDirty}
+                onClick={handleSaveGithubToken}
+                className="h-9 shrink-0 rounded-lg bg-sky-600 px-3 text-xs font-semibold text-white transition hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {busyAction === 'gh_token' ? 'Salvando...' : 'Salvar'}
+              </button>
+
+              {githubVault.githubToken && (
+                <button
+                  id="btn-delete-gh-token"
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={handleClearGithubToken}
+                  title="Remover token GitHub do cofre"
+                  className="flex h-9 shrink-0 items-center justify-center rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 text-rose-600 transition hover:bg-rose-500/20 disabled:opacity-50 dark:text-rose-300"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <label className="flex h-10 w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 text-xs text-[var(--text-primary)] transition hover:border-[var(--border-strong)]">
+            <span className="flex items-center gap-2.5">
+              <input
+                id="chk-gh-autosync"
+                type="checkbox"
+                checked={githubVault.config.autoSyncEnabled}
+                onChange={(e) =>
+                  githubVault.onUpdateConfig({ autoSyncEnabled: e.target.checked })
+                }
+                className="h-4 w-4 shrink-0 rounded accent-sky-600"
+              />
+              <span className="font-semibold">Auto-Sync Inteligente</span>
+            </span>
+            <span className="text-[10px] text-[var(--text-muted)]">
+              Check no boot + envio 15s após editar
+            </span>
+          </label>
+        </div>
+
+        {(githubVault.lastSyncedAt || githubVault.lastSyncedSha) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-[var(--text-muted)]">
+            <span>
+              Último sync:{' '}
+              {githubVault.lastSyncedAt
+                ? new Date(githubVault.lastSyncedAt).toLocaleString('pt-BR', {
+                    day: '2-digit',
+                    month: '2-digit',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })
+                : '—'}
+            </span>
+            {githubVault.lastSyncedSha && (
+              <span className="font-mono">SHA {githubVault.lastSyncedSha.slice(0, 7)}</span>
+            )}
+          </div>
+        )}
+
+        {ghTestResult && (
+          <div
+            role="status"
+            className={`flex items-start gap-2 rounded-lg border px-2.5 py-2 text-[11px] leading-snug ${
+              ghTestResult.ok
+                ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-200'
+                : 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-200'
+            }`}
+          >
+            {ghTestResult.ok ? (
+              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+            ) : (
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-500" />
+            )}
+            <span>{ghTestResult.message}</span>
+          </div>
+        )}
+
+        {!ghTestResult && githubVault.syncError && githubVault.syncStatus === 'error' && (
+          <div
+            role="status"
+            className="flex items-start gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-2 text-[11px] leading-snug text-rose-700 dark:text-rose-200"
+          >
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-500" />
+            <span>{githubVault.syncError}</span>
+          </div>
+        )}
+
+        <div className="flex flex-wrap gap-2 pt-0.5">
+          <button
+            id="btn-gh-test-connection"
+            type="button"
+            disabled={busyAction !== null || githubVault.syncStatus === 'syncing'}
+            onClick={handleTestGithubConnection}
+            className="flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] transition hover:border-sky-500/45 hover:bg-[var(--bg-surface-hover)] disabled:opacity-60"
+          >
+            <PlugZap className="h-3.5 w-3.5 text-sky-500" />
+            <span>{busyAction === 'gh_test' ? 'Testando...' : 'Testar Conexão'}</span>
+          </button>
+
+          <button
+            id="btn-gh-manual-push"
+            type="button"
+            disabled={busyAction !== null || githubVault.syncStatus === 'syncing'}
+            onClick={handleGithubManualPush}
+            className="flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-500/20 disabled:opacity-60 dark:text-emerald-300"
+          >
+            <CloudUpload className="h-3.5 w-3.5" />
+            <span>
+              {busyAction === 'gh_push' ? 'Enviando...' : 'Enviar para Nuvem (Push)'}
+            </span>
+          </button>
+
+          <button
+            id="btn-gh-manual-pull"
+            type="button"
+            disabled={busyAction !== null || githubVault.syncStatus === 'syncing'}
+            onClick={handleGithubManualPull}
+            className="flex items-center gap-1.5 rounded-lg border border-sky-500/35 bg-sky-500/10 px-3 py-1.5 text-xs font-semibold text-sky-700 transition hover:bg-sky-500/20 disabled:opacity-60 dark:text-sky-300"
+          >
+            <CloudDownload className="h-3.5 w-3.5" />
+            <span>
+              {busyAction === 'gh_pull' ? 'Baixando...' : 'Baixar da Nuvem (Pull)'}
+            </span>
+          </button>
+        </div>
+      </div>
+
       {/* Native Export / Import Backup JSON */}
       <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-3.5">
         <div className="text-xs font-semibold text-[var(--text-primary)]">
@@ -444,6 +872,7 @@ interface SettingsModalProps {
   settings: PortfolioSettings
   brapiToken: string
   isDesktopVault: boolean
+  githubVault: GitHubVaultSettingsBridge
   onClose: () => void
   onUpdateSettings: (patch: Partial<PortfolioSettings>) => void
   onSaveApiToken: (token: string) => Promise<void>
@@ -458,6 +887,7 @@ export function SettingsModal({
   settings,
   brapiToken,
   isDesktopVault,
+  githubVault,
   onClose,
   onUpdateSettings,
   onSaveApiToken,
@@ -478,14 +908,14 @@ export function SettingsModal({
         if (e.target === e.currentTarget) onClose()
       }}
     >
-      <div className="surface-panel max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl p-6 shadow-2xl">
+      <div className="surface-panel max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-2xl p-6 shadow-2xl">
         <div className="mb-5 flex items-center justify-between">
           <div>
             <h2 className="font-display text-base font-bold text-[var(--text-primary)]">
               Configurações &amp; Dados Locais
             </h2>
             <p className="text-xs text-[var(--text-secondary)]">
-              Persistência 100% local com cofre nativo de credenciais e backup JSON seguro.
+              Persistência 100% local com cofre nativo de credenciais, GitHub Vault Sync e backup JSON.
             </p>
           </div>
           <button
@@ -501,6 +931,7 @@ export function SettingsModal({
           settings={settings}
           brapiToken={brapiToken}
           isDesktopVault={isDesktopVault}
+          githubVault={githubVault}
           onUpdateSettings={onUpdateSettings}
           onSaveApiToken={onSaveApiToken}
           onExportBackup={onExportBackup}

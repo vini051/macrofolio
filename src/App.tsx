@@ -25,18 +25,18 @@ import {
   type MobileTab,
 } from './components/MobileNavigation'
 import { MoveNodeModal } from './components/MoveNodeModal'
-import {
-  NodeModal,
-  buildNewAssetNode,
-  buildNewCategoryNode,
-  type NodeModalState,
-} from './components/NodeModal'
+import { NodeModal, type NodeModalState } from './components/NodeModal'
 import {
   ContributionHistoryView,
   NaturalEquilibriumView,
   ShoppingListCard,
 } from './components/RebalanceViews'
-import { SettingsModal, SettingsPanelContent } from './components/SettingsModal'
+import {
+  SettingsModal,
+  SettingsPanelContent,
+  type GitHubVaultSettingsBridge,
+} from './components/SettingsModal'
+import { SyncConflictModal } from './components/SyncConflictModal'
 import { TopHeader, type PrimarySection } from './components/TopHeader'
 import {
   createEmptyRoot,
@@ -44,6 +44,7 @@ import {
   createSampleRoot,
 } from './data/seedPortfolio'
 import { formatBRL, formatPct, formatUnits, parseLocaleNumber } from './engine/decimal'
+import { buildNewAssetNode, buildNewCategoryNode } from './engine/nodeBuilders'
 import {
   applyManualOverridesToSimulation,
   applyShoppingListToTree,
@@ -62,6 +63,26 @@ import {
   updateNodeData,
   updateNodeTargetPct,
 } from './engine/treeEngine'
+import {
+  AUTO_PUSH_DEBOUNCE_MS,
+  computePortfolioDataFingerprint,
+  isVaultConfigured,
+  loadGitHubVaultMeta,
+  performAutoPush,
+  performManualPull,
+  performManualPush,
+  performSmartSync,
+  performStartupSyncCheck,
+  performTestVaultConnection,
+  saveGitHubVaultMeta,
+  snoozeSyncConflict,
+  summarizePortfolioVersion,
+  type GitHubVaultConfig,
+  type GitHubVaultSyncMetadata,
+  type SyncConflictInfo,
+  type SyncOperationOutcome,
+  type VaultSyncStatus,
+} from './services/githubVaultSync'
 import { syncAllMarketQuotes } from './services/marketData'
 import {
   exportPortfolioBackupJSON,
@@ -75,8 +96,10 @@ import {
 } from './storage/portfolioDb'
 import {
   getSecureApiToken,
+  getSecureGithubToken,
   isDesktopVaultRuntime,
   saveSecureApiToken,
+  saveSecureGithubToken,
 } from './storage/secureVault'
 import type {
   AssetNode,
@@ -138,6 +161,13 @@ export function App() {
   )
   const [hydrated, setHydrated] = useState(false)
   const [brapiToken, setBrapiToken] = useState<string>('')
+  const [githubToken, setGithubToken] = useState<string>('')
+  const [syncMeta, setSyncMeta] = useState<GitHubVaultSyncMetadata>(() => loadGitHubVaultMeta())
+  const [syncStatus, setSyncStatus] = useState<VaultSyncStatus>('unconfigured')
+  const [syncError, setSyncError] = useState<string | null>(null)
+  const [conflictInfo, setConflictInfo] = useState<SyncConflictInfo | null>(null)
+  const [conflictModalOpen, setConflictModalOpen] = useState<boolean>(false)
+  const [conflictBusyAction, setConflictBusyAction] = useState<'pull' | 'push' | null>(null)
   const [activeSection, setActiveSection] = useState<PrimarySection>('portfolio')
   const [mobileTab, setMobileTab] = useState<MobileTab>('portfolio')
   const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false)
@@ -148,7 +178,32 @@ export function App() {
   )
   const [contributionInput, setContributionInput] = useState<string>('2.500,00')
   const [showShoppingPanel, setShowShoppingPanel] = useState<boolean>(false)
-  const [shoppingOverrides, setShoppingOverrides] = useState<Record<string, number>>({})
+  const [shoppingOverrideEntry, setShoppingOverrideEntry] = useState<{
+    key: string
+    overrides: Record<string, number>
+  }>({ key: '', overrides: {} })
+  const shoppingOverrideKey = `${contributionInput}|${String(state.settings.sweepLeftoverCash)}`
+  const shoppingOverrides = useMemo(
+    () =>
+      shoppingOverrideEntry.key === shoppingOverrideKey ? shoppingOverrideEntry.overrides : {},
+    [shoppingOverrideEntry, shoppingOverrideKey],
+  )
+  const setShoppingOverrides = useCallback(
+    (
+      next:
+        | Record<string, number>
+        | ((prev: Record<string, number>) => Record<string, number>),
+    ) => {
+      setShoppingOverrideEntry((curr) => {
+        const base = curr.key === shoppingOverrideKey ? curr.overrides : {}
+        return {
+          key: shoppingOverrideKey,
+          overrides: typeof next === 'function' ? next(base) : next,
+        }
+      })
+    },
+    [shoppingOverrideKey],
+  )
   const [isSyncingQuotes, setIsSyncingQuotes] = useState<boolean>(false)
   const [nodeModal, setNodeModal] = useState<NodeModalState>({ open: false })
   const [movingNode, setMovingNode] = useState<PortfolioNode | null>(null)
@@ -156,6 +211,34 @@ export function App() {
   const [clearModalOpen, setClearModalOpen] = useState<boolean>(false)
   const [toast, setToast] = useState<ToastMessage | null>(null)
   const [flashedAssetIds, setFlashedAssetIds] = useState<Set<string>>(new Set())
+
+  const latestStateRef = useRef<PersistedPortfolioState>(state)
+  const syncMetaRef = useRef<GitHubVaultSyncMetadata>(syncMeta)
+  const githubTokenRef = useRef<string>(githubToken)
+  const syncStatusRef = useRef<VaultSyncStatus>(syncStatus)
+  const conflictSnoozedRef = useRef<boolean>(false)
+  const syncInFlightRef = useRef<boolean>(false)
+  const autoPushTimerRef = useRef<number | null>(null)
+  const lastCleanFingerprintRef = useRef<string | null>(null)
+  const saveTimerRef = useRef<number | null>(null)
+  const hasPendingSaveRef = useRef<boolean>(false)
+  const skipNextAutoSaveRef = useRef<boolean>(true)
+
+  useEffect(() => {
+    latestStateRef.current = state
+  }, [state])
+
+  useEffect(() => {
+    syncMetaRef.current = syncMeta
+  }, [syncMeta])
+
+  useEffect(() => {
+    githubTokenRef.current = githubToken
+  }, [githubToken])
+
+  useEffect(() => {
+    syncStatusRef.current = syncStatus
+  }, [syncStatus])
 
   const activeTab = state.uiState.activeTab
   const effectiveMobilePortfolioView: 'graph' | 'tree' | 'map' =
@@ -186,6 +269,175 @@ export function App() {
     }, 5200)
   }, [])
 
+  const clearAutoPushTimer = useCallback(() => {
+    if (autoPushTimerRef.current !== null) {
+      window.clearTimeout(autoPushTimerRef.current)
+      autoPushTimerRef.current = null
+    }
+  }, [])
+
+  const commitSyncMeta = useCallback((nextMeta: GitHubVaultSyncMetadata) => {
+    syncMetaRef.current = nextMeta
+    setSyncMeta(nextMeta)
+    saveGitHubVaultMeta(nextMeta)
+  }, [])
+
+  const applySyncOutcome = useCallback(
+    (
+      outcome: SyncOperationOutcome,
+      options?: {
+        openConflictModal?: boolean
+        notifyPull?: boolean
+        notifyPush?: boolean
+        notifyUpToDate?: boolean
+        notifyError?: boolean
+      },
+    ) => {
+      let effectiveMeta = outcome.nextMeta
+      let effectiveStatus = outcome.status
+
+      if (outcome.appliedState) {
+        const appliedFp = computePortfolioDataFingerprint(outcome.appliedState)
+        lastCleanFingerprintRef.current = appliedFp
+        latestStateRef.current = outcome.appliedState
+        setState(outcome.appliedState)
+        setShoppingOverrideEntry({ key: '', overrides: {} })
+      } else if (outcome.kind === 'pushed') {
+        const pushedFp = effectiveMeta.lastSyncedFingerprint
+        const liveFp = computePortfolioDataFingerprint(latestStateRef.current)
+        if (pushedFp && liveFp === pushedFp) {
+          lastCleanFingerprintRef.current = pushedFp
+        } else {
+          // User edited again while PUT was in flight: preserve pending dirty flag
+          effectiveMeta = { ...effectiveMeta, isDirty: true }
+          effectiveStatus = 'pending_local'
+        }
+      } else if (outcome.kind === 'up_to_date' && effectiveMeta.lastSyncedFingerprint) {
+        const liveFp = computePortfolioDataFingerprint(latestStateRef.current)
+        if (liveFp === effectiveMeta.lastSyncedFingerprint) {
+          lastCleanFingerprintRef.current = effectiveMeta.lastSyncedFingerprint
+        }
+      }
+
+      if (outcome.conflictSnoozed !== undefined) {
+        conflictSnoozedRef.current = outcome.conflictSnoozed
+      }
+
+      commitSyncMeta(effectiveMeta)
+      syncStatusRef.current = effectiveStatus
+      setSyncStatus(effectiveStatus)
+      setSyncError(outcome.kind === 'error' ? (outcome.message ?? null) : null)
+
+      if (outcome.conflict) {
+        setConflictInfo(outcome.conflict)
+        if (options?.openConflictModal !== false && !conflictSnoozedRef.current) {
+          setSettingsOpen(false)
+          setConflictModalOpen(true)
+        }
+      } else if (outcome.kind === 'pulled' || outcome.kind === 'pushed' || outcome.kind === 'up_to_date') {
+        setConflictInfo(null)
+        setConflictModalOpen(false)
+      }
+
+      if (outcome.kind === 'pulled' && options?.notifyPull !== false) {
+        showToast(outcome.message ?? 'Carteira sincronizada do GitHub', 'success')
+      } else if (outcome.kind === 'pushed' && options?.notifyPush) {
+        showToast(outcome.message ?? 'Carteira sincronizada e salva no GitHub!', 'success')
+      } else if (outcome.kind === 'up_to_date' && options?.notifyUpToDate) {
+        showToast(outcome.message ?? 'Carteira já está sincronizada com o GitHub.', 'info')
+      } else if (outcome.kind === 'ready_initial' && options?.notifyUpToDate) {
+        showToast(outcome.message ?? 'Pronto para 1º envio ao GitHub.', 'info')
+      } else if (outcome.kind === 'error' && options?.notifyError) {
+        showToast(outcome.message ?? 'Erro ao sincronizar com o GitHub.', 'warning')
+      }
+    },
+    [commitSyncMeta, showToast],
+  )
+
+  const runAutoPushBackground = useCallback(async () => {
+    clearAutoPushTimer()
+    if (syncInFlightRef.current) return
+
+    const currentMeta = syncMetaRef.current
+    const token = githubTokenRef.current
+    if (
+      !isVaultConfigured(currentMeta.config, token) ||
+      !currentMeta.config.autoSyncEnabled ||
+      conflictSnoozedRef.current ||
+      syncStatusRef.current === 'conflict'
+    ) {
+      return
+    }
+
+    const currentFp = computePortfolioDataFingerprint(latestStateRef.current)
+    const dirtyNow =
+      currentMeta.isDirty ||
+      (lastCleanFingerprintRef.current !== null && currentFp !== lastCleanFingerprintRef.current)
+    if (!dirtyNow) return
+
+    const metaToPush: GitHubVaultSyncMetadata = currentMeta.isDirty
+      ? currentMeta
+      : {
+          ...currentMeta,
+          isDirty: true,
+          localModifiedAt: new Date().toISOString(),
+        }
+    if (!currentMeta.isDirty) {
+      commitSyncMeta(metaToPush)
+    }
+
+    syncInFlightRef.current = true
+    syncStatusRef.current = 'syncing'
+    setSyncStatus('syncing')
+    try {
+      const outcome = await performAutoPush({
+        meta: metaToPush,
+        token,
+        localState: latestStateRef.current,
+        conflictSnoozed: conflictSnoozedRef.current,
+      })
+      applySyncOutcome(outcome, {
+        openConflictModal: true,
+        notifyPull: false,
+        notifyPush: false,
+        notifyError: false,
+      })
+    } finally {
+      syncInFlightRef.current = false
+    }
+  }, [applySyncOutcome, clearAutoPushTimer, commitSyncMeta])
+
+  const scheduleAutoPush = useCallback(() => {
+    clearAutoPushTimer()
+    const currentMeta = syncMetaRef.current
+    const token = githubTokenRef.current
+    if (
+      !isVaultConfigured(currentMeta.config, token) ||
+      !currentMeta.config.autoSyncEnabled ||
+      conflictSnoozedRef.current ||
+      syncStatusRef.current === 'conflict'
+    ) {
+      return
+    }
+    autoPushTimerRef.current = window.setTimeout(() => {
+      autoPushTimerRef.current = null
+      void runAutoPushBackground()
+    }, AUTO_PUSH_DEBOUNCE_MS)
+  }, [clearAutoPushTimer, runAutoPushBackground])
+
+  const handleSnoozeConflict = useCallback(() => {
+    const snoozed = snoozeSyncConflict(syncMetaRef.current)
+    conflictSnoozedRef.current = snoozed.conflictSnoozed
+    syncStatusRef.current = snoozed.status
+    setSyncStatus(snoozed.status)
+    setConflictModalOpen(false)
+    clearAutoPushTimer()
+    showToast(
+      'Divergência adiada nesta sessão. Clique no ícone de nuvem âmbar quando quiser resolver.',
+      'info',
+    )
+  }, [clearAutoPushTimer, showToast])
+
   // Desarma o watchdog HTML (4s), exibe a janela principal (se ainda oculta) e notifica o watchdog Rust (3.5s)
   useEffect(() => {
     const win = window as unknown as {
@@ -204,30 +456,141 @@ export function App() {
     }
   }, [])
 
+  // Hidratação local imediata + Startup Check não bloqueante do GitHub Vault em background
   useEffect(() => {
     let active = true
     ;(async () => {
+      let initialState = createSamplePortfolioState()
+      let loadedGhToken = ''
+      const loadedMeta = loadGitHubVaultMeta()
+
       try {
-        const [loaded, savedToken] = await Promise.all([
+        const [loaded, savedBrapiToken, savedGithubToken] = await Promise.all([
           loadPortfolioState(),
           getSecureApiToken(),
+          getSecureGithubToken(),
         ])
         if (!active) return
-        setState(sanitizePersistedState(loaded))
-        setBrapiToken(savedToken)
+        initialState = sanitizePersistedState(loaded)
+        loadedGhToken = savedGithubToken
+        latestStateRef.current = initialState
+        setState(initialState)
+        setBrapiToken(savedBrapiToken)
+        setGithubToken(savedGithubToken)
+        githubTokenRef.current = savedGithubToken
       } catch {
         if (!active) return
-        setState(createSamplePortfolioState())
+        latestStateRef.current = initialState
+        setState(initialState)
       } finally {
         if (active) {
+          const initialFp = computePortfolioDataFingerprint(initialState)
+          lastCleanFingerprintRef.current = loadedMeta.isDirty
+            ? (loadedMeta.lastSyncedFingerprint ?? null)
+            : initialFp
+          commitSyncMeta(loadedMeta)
+
+          const configured = isVaultConfigured(loadedMeta.config, loadedGhToken)
+          const initialStatus: VaultSyncStatus = !configured
+            ? 'unconfigured'
+            : loadedMeta.isDirty
+              ? 'pending_local'
+              : loadedMeta.lastSyncedSha
+                ? 'synced'
+                : 'ready_initial'
+          syncStatusRef.current = initialStatus
+          setSyncStatus(initialStatus)
           setHydrated(true)
         }
       }
+
+      if (!active) return
+      if (isVaultConfigured(loadedMeta.config, loadedGhToken) && loadedMeta.config.autoSyncEnabled) {
+        if (syncInFlightRef.current) return
+        syncInFlightRef.current = true
+        syncStatusRef.current = 'syncing'
+        setSyncStatus('syncing')
+        try {
+          const outcome = await performStartupSyncCheck({
+            meta: loadedMeta,
+            token: loadedGhToken,
+            localState: initialState,
+            conflictSnoozed: conflictSnoozedRef.current,
+          })
+          if (!active) return
+          applySyncOutcome(outcome, {
+            openConflictModal: true,
+            notifyPull: true,
+            notifyPush: false,
+            notifyError: false,
+          })
+          if (outcome.kind === 'pending_push') {
+            scheduleAutoPush()
+          }
+        } finally {
+          syncInFlightRef.current = false
+        }
+      }
     })()
+
     return () => {
       active = false
+      clearAutoPushTimer()
     }
-  }, [])
+  }, [applySyncOutcome, clearAutoPushTimer, commitSyncMeta, scheduleAutoPush])
+
+  // Detecta exclusivamente edições reais nos dados da carteira (ignora pan/zoom, abas, collapse, tema e API quotes)
+  useEffect(() => {
+    if (!hydrated) return
+    const timer = window.setTimeout(() => {
+      const currentFp = computePortfolioDataFingerprint(latestStateRef.current)
+      if (lastCleanFingerprintRef.current === null) {
+        lastCleanFingerprintRef.current = currentFp
+        return
+      }
+      if (currentFp === lastCleanFingerprintRef.current) {
+        return
+      }
+
+      const currentMeta = syncMetaRef.current
+      const nowIso = new Date().toISOString()
+      const nextMeta: GitHubVaultSyncMetadata = {
+        ...currentMeta,
+        isDirty: true,
+        localModifiedAt: nowIso,
+      }
+      commitSyncMeta(nextMeta)
+
+      if (
+        isVaultConfigured(nextMeta.config, githubTokenRef.current) &&
+        syncStatusRef.current !== 'conflict' &&
+        syncStatusRef.current !== 'syncing'
+      ) {
+        syncStatusRef.current = 'pending_local'
+        setSyncStatus('pending_local')
+      }
+
+      scheduleAutoPush()
+    }, 150)
+
+    return () => {
+      window.clearTimeout(timer)
+    }
+  }, [state, hydrated, commitSyncMeta, scheduleAutoPush])
+
+  // Dispara auto-push imediato em background ao minimizar/trocar de app (visibilitychange === 'hidden')
+  // sem jamais bloquear ou atrasar o evento CloseRequested no Windows.
+  useEffect(() => {
+    const handleVisibilityHiddenPush = () => {
+      if (document.visibilityState === 'hidden') {
+        void runAutoPushBackground()
+      }
+    }
+    document.addEventListener('visibilitychange', handleVisibilityHiddenPush)
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityHiddenPush)
+    }
+  }, [runAutoPushBackground])
 
   const handleSaveApiToken = useCallback(
     async (rawToken: string) => {
@@ -255,11 +618,321 @@ export function App() {
     [showToast],
   )
 
+  const handleSaveGithubToken = useCallback(
+    async (rawToken: string) => {
+      const trimmed = rawToken.trim()
+      try {
+        await saveSecureGithubToken(trimmed)
+        githubTokenRef.current = trimmed
+        setGithubToken(trimmed)
+
+        const configured = isVaultConfigured(syncMetaRef.current.config, trimmed)
+        const nextStatus: VaultSyncStatus = !configured
+          ? 'unconfigured'
+          : syncMetaRef.current.isDirty
+            ? 'pending_local'
+            : syncMetaRef.current.lastSyncedSha
+              ? 'synced'
+              : 'ready_initial'
+        syncStatusRef.current = nextStatus
+        setSyncStatus(nextStatus)
+        setSyncError(null)
+
+        showToast(
+          trimmed
+            ? isDesktopVaultRuntime()
+              ? 'Token GitHub Vault salvo no Gerenciador de Credenciais do Windows!'
+              : 'Token GitHub Vault salvo com segurança no armazenamento isolado do dispositivo.'
+            : 'Token GitHub Vault removido do cofre de credenciais.',
+          'success',
+        )
+      } catch (err) {
+        showToast(
+          err instanceof Error
+            ? `Falha ao salvar token GitHub no cofre: ${err.message}`
+            : 'Não foi possível salvar o token GitHub no cofre.',
+          'warning',
+        )
+      }
+    },
+    [showToast],
+  )
+
+  const handleUpdateGitHubVaultConfig = useCallback(
+    (patch: Partial<GitHubVaultConfig>) => {
+      const prev = syncMetaRef.current
+      const nextConfig: GitHubVaultConfig = {
+        ...prev.config,
+        ...patch,
+      }
+      const targetChanged =
+        (patch.repoFullName !== undefined &&
+          patch.repoFullName.trim() !== prev.config.repoFullName.trim()) ||
+        (patch.branch !== undefined && patch.branch.trim() !== prev.config.branch.trim()) ||
+        (patch.filePath !== undefined && patch.filePath.trim() !== prev.config.filePath.trim())
+
+      const nextMeta: GitHubVaultSyncMetadata = targetChanged
+        ? {
+            ...prev,
+            config: nextConfig,
+            lastSyncedSha: null,
+            lastSyncedAt: null,
+            lastSyncedFingerprint: null,
+          }
+        : {
+            ...prev,
+            config: nextConfig,
+          }
+
+      commitSyncMeta(nextMeta)
+      if (targetChanged) {
+        conflictSnoozedRef.current = false
+        setConflictInfo(null)
+        setConflictModalOpen(false)
+        clearAutoPushTimer()
+      }
+
+      const configured = isVaultConfigured(nextConfig, githubTokenRef.current)
+      const nextStatus: VaultSyncStatus = !configured
+        ? 'unconfigured'
+        : nextMeta.isDirty
+          ? 'pending_local'
+          : nextMeta.lastSyncedSha
+            ? 'synced'
+            : 'ready_initial'
+      syncStatusRef.current = nextStatus
+      setSyncStatus(nextStatus)
+      setSyncError(null)
+    },
+    [clearAutoPushTimer, commitSyncMeta],
+  )
+
+  const handleTestGitHubConnection = useCallback(
+    async (config: GitHubVaultConfig, token: string) => {
+      const result = await performTestVaultConnection({ config, token })
+      if (result.ok) {
+        const nextStatus: VaultSyncStatus = result.fileExists
+          ? syncMetaRef.current.lastSyncedSha === result.sha
+            ? syncMetaRef.current.isDirty
+              ? 'pending_local'
+              : 'synced'
+            : syncStatusRef.current === 'unconfigured'
+              ? 'pending_local'
+              : syncStatusRef.current
+          : 'ready_initial'
+        syncStatusRef.current = nextStatus
+        setSyncStatus(nextStatus)
+        setSyncError(null)
+      }
+      return { ok: result.ok, message: result.message }
+    },
+    [],
+  )
+
+  const handleManualGitHubPush = useCallback(
+    async (configOverride?: GitHubVaultConfig, tokenOverride?: string) => {
+      if (syncInFlightRef.current) return
+      clearAutoPushTimer()
+      const meta = configOverride
+        ? { ...syncMetaRef.current, config: configOverride }
+        : syncMetaRef.current
+      const token = (tokenOverride ?? githubTokenRef.current).trim()
+
+      syncInFlightRef.current = true
+      syncStatusRef.current = 'syncing'
+      setSyncStatus('syncing')
+      try {
+        const outcome = await performManualPush({
+          meta,
+          token,
+          localState: latestStateRef.current,
+        })
+        if (outcome.kind === 'conflict') {
+          conflictSnoozedRef.current = false
+        }
+        applySyncOutcome(outcome, {
+          openConflictModal: true,
+          notifyPush: true,
+          notifyUpToDate: true,
+          notifyError: true,
+        })
+      } finally {
+        syncInFlightRef.current = false
+      }
+    },
+    [applySyncOutcome, clearAutoPushTimer],
+  )
+
+  const handleManualGitHubPull = useCallback(
+    async (configOverride?: GitHubVaultConfig, tokenOverride?: string) => {
+      if (syncInFlightRef.current) return
+      clearAutoPushTimer()
+      const meta = configOverride
+        ? { ...syncMetaRef.current, config: configOverride }
+        : syncMetaRef.current
+      const token = (tokenOverride ?? githubTokenRef.current).trim()
+
+      syncInFlightRef.current = true
+      syncStatusRef.current = 'syncing'
+      setSyncStatus('syncing')
+      try {
+        const outcome = await performManualPull({
+          meta,
+          token,
+          localState: latestStateRef.current,
+          forceReplaceLocal: false,
+        })
+        if (outcome.kind === 'conflict') {
+          conflictSnoozedRef.current = false
+        }
+        applySyncOutcome(outcome, {
+          openConflictModal: true,
+          notifyPull: true,
+          notifyUpToDate: true,
+          notifyError: true,
+        })
+      } finally {
+        syncInFlightRef.current = false
+      }
+    },
+    [applySyncOutcome, clearAutoPushTimer],
+  )
+
+  const handleCloudSyncClick = useCallback(() => {
+    const currentMeta = syncMetaRef.current
+    const token = githubTokenRef.current
+
+    if (!isVaultConfigured(currentMeta.config, token)) {
+      if (isMobile) {
+        setMobileTab('settings')
+      } else {
+        setSettingsOpen(true)
+      }
+      window.setTimeout(() => {
+        document
+          .getElementById('github-vault-settings')
+          ?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      }, 120)
+      return
+    }
+
+    if (syncStatusRef.current === 'conflict' && conflictInfo) {
+      // Refresh local summary with any edits made while conflict was snoozed
+      setConflictInfo((prev) => {
+        if (!prev) return prev
+        const localUpdatedAt =
+          syncMetaRef.current.localModifiedAt ??
+          syncMetaRef.current.lastSyncedAt ??
+          latestStateRef.current.lastQuotesUpdatedAt ??
+          null
+        return {
+          ...prev,
+          local: summarizePortfolioVersion(
+            latestStateRef.current,
+            localUpdatedAt,
+            syncMetaRef.current.lastSyncedSha,
+          ),
+        }
+      })
+      setConflictModalOpen(true)
+      return
+    }
+
+    if (syncInFlightRef.current) return
+    clearAutoPushTimer()
+    conflictSnoozedRef.current = false
+    syncInFlightRef.current = true
+    syncStatusRef.current = 'syncing'
+    setSyncStatus('syncing')
+    void performSmartSync({
+      meta: currentMeta,
+      token,
+      localState: latestStateRef.current,
+    })
+      .then((outcome) => {
+        applySyncOutcome(outcome, {
+          openConflictModal: true,
+          notifyPull: true,
+          notifyPush: true,
+          notifyUpToDate: true,
+          notifyError: true,
+        })
+      })
+      .finally(() => {
+        syncInFlightRef.current = false
+      })
+  }, [applySyncOutcome, clearAutoPushTimer, conflictInfo, isMobile])
+
+  const handleResolveConflictPull = useCallback(async () => {
+    if (syncInFlightRef.current) return
+    clearAutoPushTimer()
+    setConflictBusyAction('pull')
+    syncInFlightRef.current = true
+    syncStatusRef.current = 'syncing'
+    setSyncStatus('syncing')
+    try {
+      const outcome = await performManualPull({
+        meta: syncMetaRef.current,
+        token: githubTokenRef.current,
+        localState: latestStateRef.current,
+        forceReplaceLocal: true,
+      })
+      applySyncOutcome(outcome, {
+        openConflictModal: false,
+        notifyPull: true,
+        notifyError: true,
+      })
+    } finally {
+      syncInFlightRef.current = false
+      setConflictBusyAction(null)
+    }
+  }, [applySyncOutcome, clearAutoPushTimer])
+
+  const handleResolveConflictPush = useCallback(async () => {
+    if (!conflictInfo || syncInFlightRef.current) return
+    clearAutoPushTimer()
+    setConflictBusyAction('push')
+    syncInFlightRef.current = true
+    syncStatusRef.current = 'syncing'
+    setSyncStatus('syncing')
+    try {
+      const outcome = await performManualPush({
+        meta: syncMetaRef.current,
+        token: githubTokenRef.current,
+        localState: latestStateRef.current,
+        forceRemoteSha: conflictInfo.remoteSha,
+      })
+      applySyncOutcome(outcome, {
+        openConflictModal: true,
+        notifyPush: true,
+        notifyError: true,
+      })
+    } finally {
+      syncInFlightRef.current = false
+      setConflictBusyAction(null)
+    }
+  }, [applySyncOutcome, clearAutoPushTimer, conflictInfo])
+
+  const githubVaultBridge: GitHubVaultSettingsBridge = {
+    config: syncMeta.config,
+    githubToken,
+    syncStatus,
+    lastSyncedAt: syncMeta.lastSyncedAt,
+    lastSyncedSha: syncMeta.lastSyncedSha,
+    syncError,
+    onUpdateConfig: handleUpdateGitHubVaultConfig,
+    onSaveGithubToken: handleSaveGithubToken,
+    onTestConnection: handleTestGitHubConnection,
+    onManualPush: handleManualGitHubPush,
+    onManualPull: handleManualGitHubPull,
+  }
+
   // Interceptação do botão "Voltar" nativo do Android (popstate / backbutton):
   // fecha o overlay/menu/modal/balão atual ou retorna à aba Carteira em vez de fechar o app abruptamente.
   const overlayHistoryActiveRef = useRef<boolean>(false)
   const ignoringPopRef = useRef<boolean>(false)
   const overlaySnapshotRef = useRef({
+    conflictModalOpen,
     clearModalOpen,
     nodeModalOpen: nodeModal.open,
     movingNodeOpen: Boolean(movingNode),
@@ -273,6 +946,7 @@ export function App() {
 
   useEffect(() => {
     overlaySnapshotRef.current = {
+      conflictModalOpen,
       clearModalOpen,
       nodeModalOpen: nodeModal.open,
       movingNodeOpen: Boolean(movingNode),
@@ -284,6 +958,7 @@ export function App() {
       mobileTab,
     }
   }, [
+    conflictModalOpen,
     clearModalOpen,
     nodeModal.open,
     movingNode,
@@ -296,7 +971,8 @@ export function App() {
   ])
 
   const hasInterceptableOverlay = Boolean(
-    clearModalOpen ||
+    conflictModalOpen ||
+      clearModalOpen ||
       nodeModal.open ||
       movingNode ||
       settingsOpen ||
@@ -332,6 +1008,7 @@ export function App() {
     const closeTopmostOverlay = (): { closed: boolean; hasRemaining: boolean } => {
       const snap = overlaySnapshotRef.current
       const activeCount =
+        Number(snap.conflictModalOpen) +
         Number(snap.clearModalOpen) +
         Number(snap.nodeModalOpen) +
         Number(snap.movingNodeOpen) +
@@ -345,7 +1022,9 @@ export function App() {
         return { closed: false, hasRemaining: false }
       }
 
-      if (snap.clearModalOpen) {
+      if (snap.conflictModalOpen) {
+        handleSnoozeConflict()
+      } else if (snap.clearModalOpen) {
         setClearModalOpen(false)
       } else if (snap.nodeModalOpen) {
         setNodeModal({ open: false })
@@ -399,16 +1078,7 @@ export function App() {
       window.removeEventListener('popstate', handlePopState)
       document.removeEventListener('backbutton', handleNativeBackButton)
     }
-  }, [dismissMobileGraphHint])
-
-  const latestStateRef = useRef<PersistedPortfolioState>(state)
-  const saveTimerRef = useRef<number | null>(null)
-  const hasPendingSaveRef = useRef<boolean>(false)
-  const skipNextAutoSaveRef = useRef<boolean>(true)
-
-  useEffect(() => {
-    latestStateRef.current = state
-  }, [state])
+  }, [dismissMobileGraphHint, handleSnoozeConflict])
 
   const flushPendingSave = useCallback(() => {
     if (saveTimerRef.current !== null) {
@@ -619,10 +1289,6 @@ export function App() {
   }, [computed, baseSimulation, shoppingOverrides])
 
   const hasManualShoppingOverrides = Object.keys(shoppingOverrides).length > 0
-
-  useEffect(() => {
-    setShoppingOverrides({})
-  }, [contributionInput, state.settings.sweepLeftoverCash])
 
   const handleSyncQuotes = async () => {
     if (isSyncingQuotes) return
@@ -1218,6 +1884,9 @@ export function App() {
         menuOpen={mobileMenuOpen}
         showGraphHint={showMobileGraphHint}
         isSyncingQuotes={isSyncingQuotes}
+        syncStatus={syncStatus}
+        lastSyncedAt={syncMeta.lastSyncedAt}
+        syncError={syncError}
         onToggleMenu={() => {
           setFabOpen(false)
           setMobileMenuOpen((open) => !open)
@@ -1228,6 +1897,7 @@ export function App() {
           setMobileTab('portfolio')
         }}
         onSyncQuotes={handleSyncQuotes}
+        onCloudSyncClick={handleCloudSyncClick}
         onDismissGraphHint={dismissMobileGraphHint}
       />
 
@@ -1239,11 +1909,15 @@ export function App() {
         usdBrlSource={state.usdBrlSource}
         lastQuotesUpdatedAt={state.lastQuotesUpdatedAt}
         isSyncingQuotes={isSyncingQuotes}
+        syncStatus={syncStatus}
+        lastSyncedAt={syncMeta.lastSyncedAt}
+        syncError={syncError}
         targetLockMode={state.settings.targetLockMode}
         theme={state.settings.theme}
         leafCount={computed.leafCount}
         isTreeValid={computed.isValid}
         onSyncQuotes={handleSyncQuotes}
+        onCloudSyncClick={handleCloudSyncClick}
         onManualUsdBrlChange={handleManualUsdBrlChange}
         onToggleTargetLockMode={() =>
           updateSettings({
@@ -1447,13 +2121,14 @@ export function App() {
                     Ajustes &amp; Dados Locais
                   </h2>
                   <p className="text-xs text-[var(--text-secondary)]">
-                    Privacidade, tema, cotações, token brapi.dev e backup JSON local.
+                    Privacidade, tema, cotações, GitHub Vault Sync, token brapi.dev e backup JSON.
                   </p>
                 </div>
                 <SettingsPanelContent
                   settings={state.settings}
                   brapiToken={brapiToken}
                   isDesktopVault={isDesktopVaultRuntime()}
+                  githubVault={githubVaultBridge}
                   onUpdateSettings={updateSettings}
                   onSaveApiToken={handleSaveApiToken}
                   onExportBackup={handleExportBackup}
@@ -1694,6 +2369,7 @@ export function App() {
         settings={state.settings}
         brapiToken={brapiToken}
         isDesktopVault={isDesktopVaultRuntime()}
+        githubVault={githubVaultBridge}
         onClose={() => setSettingsOpen(false)}
         onUpdateSettings={updateSettings}
         onSaveApiToken={handleSaveApiToken}
@@ -1709,6 +2385,14 @@ export function App() {
         onClose={() => setClearModalOpen(false)}
         onExportBackup={handleExportBackup}
         onConfirmClear={handleClearPortfolio}
+      />
+
+      <SyncConflictModal
+        conflict={conflictModalOpen ? conflictInfo : null}
+        busyAction={conflictBusyAction}
+        onPullRemote={handleResolveConflictPull}
+        onPushLocal={handleResolveConflictPush}
+        onSnooze={handleSnoozeConflict}
       />
 
       {toast && (

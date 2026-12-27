@@ -1,4 +1,4 @@
-import { MASK_BRL, usePrivacy } from '../context/PrivacyContext'
+import { MASK_BRL, usePrivacy } from '../context/privacy'
 import { formatBRL, formatMonetaryGap, formatPct, formatUSD } from '../engine/decimal'
 import type { AllocationStatus } from '../types/portfolio'
 

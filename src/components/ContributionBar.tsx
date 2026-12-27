@@ -7,7 +7,7 @@ import {
   X,
 } from 'lucide-react'
 import { useState } from 'react'
-import { MASK_BRL, MASK_DOTS, usePrivacy } from '../context/PrivacyContext'
+import { MASK_BRL, MASK_DOTS, usePrivacy } from '../context/privacy'
 import { formatBRL, parseLocaleNumber } from '../engine/decimal'
 import type { ContributionSimulationResult } from '../types/portfolio'
 

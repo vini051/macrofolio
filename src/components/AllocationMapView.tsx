@@ -11,7 +11,7 @@ import {
   Trash2,
   Wand2,
 } from 'lucide-react'
-import { usePrivacy } from '../context/PrivacyContext'
+import { usePrivacy } from '../context/privacy'
 import { formatBRL, formatPct, formatUSD } from '../engine/decimal'
 import type { AssetNode, ComputedNode, PortfolioNode } from '../types/portfolio'
 import { AllocationProgressBar } from './AllocationProgressBar'

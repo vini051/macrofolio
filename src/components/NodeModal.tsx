@@ -9,7 +9,7 @@ import {
   parseLocaleNumber,
 } from '../engine/decimal'
 import { getFractionalPrecision } from '../engine/rebalanceEngine'
-import { collectAllCategories, generateNodeId } from '../engine/treeEngine'
+import { collectAllCategories } from '../engine/treeEngine'
 import type {
   AssetMarket,
   AssetNode,
@@ -27,6 +27,8 @@ export type NodeModalState =
       parentName: string
       node?: PortfolioNode
     }
+
+type OpenNodeModalState = Extract<NodeModalState, { open: true }>
 
 interface NodeModalProps {
   state: NodeModalState
@@ -76,7 +78,13 @@ function inferDefaultsFromPath(path: string[]): {
   return { market: 'B3', currency: 'BRL', allowFractional: false }
 }
 
-export function NodeModal({
+export function NodeModal(props: NodeModalProps) {
+  if (!props.state.open) return null
+  const sessionKey = `${props.state.mode}:${props.state.parentId}:${props.state.node?.id ?? 'new'}`
+  return <NodeModalDialog key={sessionKey} {...props} state={props.state} />
+}
+
+function NodeModalDialog({
   state,
   root,
   usdBrlRate,
@@ -84,86 +92,69 @@ export function NodeModal({
   onSubmitCategory,
   onSubmitAsset,
   onSubmitTrade,
-}: NodeModalProps) {
+}: Omit<NodeModalProps, 'state'> & { state: OpenNodeModalState }) {
   const isCategory =
-    state.open &&
-    (state.mode === 'add_category' ||
-      (state.mode === 'edit' && state.node?.type === 'category'))
+    state.mode === 'add_category' ||
+    (state.mode === 'edit' && state.node?.type === 'category')
 
-  const existingAsset =
-    state.open && state.node?.type === 'asset' ? (state.node as AssetNode) : null
-
-  const isEditingRoot = state.open && state.mode === 'edit' && state.node?.id === 'root'
-
+  const existingAsset = state.node?.type === 'asset' ? (state.node as AssetNode) : null
+  const isEditingRoot = state.mode === 'edit' && state.node?.id === 'root'
   const allCategories = useMemo(() => collectAllCategories(root), [root])
 
-  const [selectedParentId, setSelectedParentId] = useState<string>('root')
-  const [assetTab, setAssetTab] = useState<'trade' | 'edit'>('edit')
+  const initialInferred = useMemo(() => {
+    const catEntry = allCategories.find((c) => c.id === state.parentId)
+    return inferDefaultsFromPath(catEntry?.path ?? [])
+  }, [allCategories, state.parentId])
+
+  const isEditingOrTrading = (state.mode === 'edit' || state.mode === 'trade') && Boolean(state.node)
+
+  const [selectedParentId, setSelectedParentId] = useState<string>(() => state.parentId)
+  const [assetTab, setAssetTab] = useState<'trade' | 'edit'>(() =>
+    isEditingOrTrading && existingAsset && state.mode === 'trade' ? 'trade' : 'edit',
+  )
   const [tradeDirection, setTradeDirection] = useState<'buy' | 'sell'>('buy')
   const [tradeQtyRaw, setTradeQtyRaw] = useState('')
-  const [tradePriceRaw, setTradePriceRaw] = useState('')
+  const [tradePriceRaw, setTradePriceRaw] = useState(() =>
+    existingAsset ? String(existingAsset.currentPrice).replace('.', ',') : '',
+  )
 
-  const [name, setName] = useState('')
-  const [tag, setTag] = useState('')
-  const [targetPct, setTargetPct] = useState('10')
-  const [ticker, setTicker] = useState('')
-  const [apiTicker, setApiTicker] = useState('')
-  const [market, setMarket] = useState<AssetMarket>('B3')
-  const [currency, setCurrency] = useState<CurrencyCode>('BRL')
-  const [quantity, setQuantity] = useState('0')
-  const [currentPrice, setCurrentPrice] = useState('0')
-  const [allowFractional, setAllowFractional] = useState(false)
+  const [name, setName] = useState(() => (isEditingOrTrading && state.node ? state.node.name : ''))
+  const [tag, setTag] = useState(() =>
+    isEditingOrTrading && state.node ? (state.node.tag ?? '') : '',
+  )
+  const [targetPct, setTargetPct] = useState(() =>
+    isEditingOrTrading && state.node
+      ? String(state.node.targetPctLocal).replace('.', ',')
+      : state.mode === 'add_category'
+        ? '25'
+        : '10',
+  )
+  const [ticker, setTicker] = useState(() => (existingAsset ? existingAsset.ticker : ''))
+  const [apiTicker, setApiTicker] = useState(() => (existingAsset ? (existingAsset.apiTicker ?? '') : ''))
+  const [market, setMarket] = useState<AssetMarket>(() =>
+    existingAsset ? existingAsset.market : initialInferred.market,
+  )
+  const [currency, setCurrency] = useState<CurrencyCode>(() =>
+    existingAsset ? existingAsset.currency : initialInferred.currency,
+  )
+  const [quantity, setQuantity] = useState(() =>
+    existingAsset ? String(existingAsset.quantity).replace('.', ',') : '0',
+  )
+  const [currentPrice, setCurrentPrice] = useState(() =>
+    existingAsset ? String(existingAsset.currentPrice).replace('.', ',') : '10,00',
+  )
+  const [allowFractional, setAllowFractional] = useState(() =>
+    existingAsset ? existingAsset.allowFractional : initialInferred.allowFractional,
+  )
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
-    if (!state.open) return
-    setError(null)
-    setSelectedParentId(state.parentId)
-
-    if ((state.mode === 'edit' || state.mode === 'trade') && state.node) {
-      setName(state.node.name)
-      setTag(state.node.tag ?? '')
-      setTargetPct(String(state.node.targetPctLocal).replace('.', ','))
-      if (state.node.type === 'asset') {
-        setTicker(state.node.ticker)
-        setApiTicker(state.node.apiTicker ?? '')
-        setMarket(state.node.market)
-        setCurrency(state.node.currency)
-        setQuantity(String(state.node.quantity).replace('.', ','))
-        setCurrentPrice(String(state.node.currentPrice).replace('.', ','))
-        setAllowFractional(state.node.allowFractional)
-        setAssetTab(state.mode === 'trade' ? 'trade' : 'edit')
-        setTradeDirection('buy')
-        setTradeQtyRaw('')
-        setTradePriceRaw(String(state.node.currentPrice).replace('.', ','))
-      }
-    } else {
-      const catEntry = allCategories.find((c) => c.id === state.parentId)
-      const inferred = inferDefaultsFromPath(catEntry?.path ?? [])
-      setAssetTab('edit')
-      setName('')
-      setTag('')
-      setTargetPct(state.mode === 'add_category' ? '25' : '10')
-      setTicker('')
-      setApiTicker('')
-      setMarket(inferred.market)
-      setCurrency(inferred.currency)
-      setAllowFractional(inferred.allowFractional)
-      setQuantity('0')
-      setCurrentPrice('10,00')
-    }
-  }, [state, allCategories])
-
-  useEffect(() => {
-    if (!state.open) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [state.open, onClose])
-
-  if (!state.open) return null
+  }, [onClose])
 
   const handleParentSelectChange = (nextParentId: string) => {
     setSelectedParentId(nextParentId)
@@ -762,28 +753,4 @@ export function NodeModal({
       </div>
     </div>
   )
-}
-
-export function buildNewCategoryNode(
-  name: string,
-  tag: string,
-  targetPctLocal: number,
-): CategoryNode {
-  return {
-    id: generateNodeId('cat'),
-    type: 'category',
-    name,
-    tag: tag || undefined,
-    targetPctLocal,
-    collapsed: false,
-    children: [],
-  }
-}
-
-export function buildNewAssetNode(asset: Omit<AssetNode, 'id' | 'type'>): AssetNode {
-  return {
-    id: generateNodeId('asset'),
-    type: 'asset',
-    ...asset,
-  }
 }

@@ -1,6 +1,7 @@
 import {
   BarChart3,
   Check,
+  Cloud,
   Coins,
   Eye,
   EyeOff,
@@ -15,9 +16,12 @@ import {
   Wallet,
   X,
 } from 'lucide-react'
-import { MaskedValue, usePrivacy } from '../context/PrivacyContext'
+import { usePrivacy } from '../context/privacy'
+import { MaskedValue } from '../context/PrivacyContext'
 import { formatBRL } from '../engine/decimal'
+import type { VaultSyncStatus } from '../services/githubVaultSync'
 import type { ActiveWorkspaceTab } from '../types/portfolio'
+import { CloudSyncButton } from './CloudSyncButton'
 
 export type MobileTab = 'portfolio' | 'contributions' | 'dashboard' | 'settings'
 
@@ -29,10 +33,14 @@ interface MobileHeaderProps {
   menuOpen: boolean
   showGraphHint: boolean
   isSyncingQuotes: boolean
+  syncStatus: VaultSyncStatus
+  lastSyncedAt: string | null
+  syncError: string | null
   onToggleMenu: () => void
   onCloseMenu: () => void
   onSelectPortfolioView: (view: 'graph' | 'tree' | 'map') => void
   onSyncQuotes: () => void
+  onCloudSyncClick: () => void
   onDismissGraphHint: () => void
 }
 
@@ -62,6 +70,16 @@ const PORTFOLIO_VIEW_OPTIONS: Array<{
   },
 ]
 
+const MOBILE_SYNC_STATUS_LABEL: Record<VaultSyncStatus, string> = {
+  unconfigured: 'Configurar',
+  syncing: 'Sincronizando...',
+  synced: 'OK',
+  ready_initial: '1º Envio',
+  pending_local: 'Pendente',
+  conflict: 'Divergência',
+  error: 'Erro',
+}
+
 export function MobileHeader({
   totalValueBRL,
   leafCount,
@@ -70,10 +88,14 @@ export function MobileHeader({
   menuOpen,
   showGraphHint,
   isSyncingQuotes,
+  syncStatus,
+  lastSyncedAt,
+  syncError,
   onToggleMenu,
   onCloseMenu,
   onSelectPortfolioView,
   onSyncQuotes,
+  onCloudSyncClick,
   onDismissGraphHint,
 }: MobileHeaderProps) {
   const { isPrivacyMode, togglePrivacyMode } = usePrivacy()
@@ -138,8 +160,20 @@ export function MobileHeader({
             </div>
           </div>
 
-          {/* Right: Mini Hamburger Menu Trigger + Dismissible Tooltip + Popover */}
-          <div className="relative shrink-0">
+          {/* Right: 1-tap GitHub Vault Sync + Mini Hamburger Menu Trigger + Dismissible Tooltip + Popover */}
+          <div className="relative flex shrink-0 items-center gap-1.5">
+            <CloudSyncButton
+              compact
+              status={syncStatus}
+              lastSyncedAt={lastSyncedAt}
+              lastError={syncError}
+              onClick={() => {
+                if (menuOpen) onCloseMenu()
+                if (showGraphHint) onDismissGraphHint()
+                onCloudSyncClick()
+              }}
+            />
+
             <button
               id="btn-mobile-menu"
               type="button"
@@ -239,6 +273,46 @@ export function MobileHeader({
                   Ações Rápidas
                 </div>
                 <div className="space-y-1">
+                  <button
+                    id="mobile-menu-cloud-sync"
+                    type="button"
+                    role="menuitem"
+                    disabled={syncStatus === 'syncing'}
+                    onClick={() => {
+                      onCloseMenu()
+                      onCloudSyncClick()
+                    }}
+                    className="flex w-full items-center justify-between gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs font-semibold text-[var(--text-primary)] transition hover:bg-[var(--bg-surface-hover)] disabled:opacity-60"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Cloud
+                        className={`h-4 w-4 shrink-0 ${
+                          syncStatus === 'conflict'
+                            ? 'text-amber-500'
+                            : syncStatus === 'synced'
+                              ? 'text-emerald-500'
+                              : syncStatus === 'syncing' || syncStatus === 'pending_local'
+                                ? 'text-sky-500'
+                                : 'text-[var(--text-secondary)]'
+                        }`}
+                      />
+                      <span>GitHub Vault Sync</span>
+                    </span>
+                    <span
+                      className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-bold ${
+                        syncStatus === 'conflict'
+                          ? 'bg-amber-500/20 text-amber-600 dark:text-amber-300'
+                          : syncStatus === 'synced'
+                            ? 'bg-emerald-500/20 text-emerald-600 dark:text-emerald-300'
+                            : syncStatus === 'pending_local' || syncStatus === 'syncing'
+                              ? 'bg-sky-500/20 text-sky-600 dark:text-sky-300'
+                              : 'bg-slate-500/15 text-[var(--text-muted)]'
+                      }`}
+                    >
+                      {MOBILE_SYNC_STATUS_LABEL[syncStatus]}
+                    </span>
+                  </button>
+
                   <button
                     id="mobile-menu-sync-quotes"
                     type="button"

@@ -1,3 +1,5 @@
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
@@ -39,6 +41,11 @@ const PORTFOLIO_TMP_FILE: &str = "portfolio-data.json.tmp";
 const KEYRING_SERVICE: &str = "com.macrofolio.desktop";
 #[cfg(not(target_os = "android"))]
 const KEYRING_BRAPI_USER: &str = "brapi_token";
+#[cfg(not(target_os = "android"))]
+const KEYRING_GITHUB_USER: &str = "github_vault_token";
+
+const GITHUB_USER_AGENT: &str = "MacroFolio-App";
+const GITHUB_API_VERSION: &str = "2022-11-28";
 
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -267,9 +274,41 @@ async fn fetch_url_text(url: String, timeout_ms: Option<u64>) -> Result<String, 
 }
 
 #[cfg(not(target_os = "android"))]
-fn brapi_keyring_entry() -> Result<keyring::Entry, String> {
-    keyring::Entry::new(KEYRING_SERVICE, KEYRING_BRAPI_USER)
+fn keyring_entry(user: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(KEYRING_SERVICE, user)
         .map_err(|e| format!("Falha ao inicializar entrada no cofre de credenciais: {e}"))
+}
+
+#[cfg(not(target_os = "android"))]
+fn save_keyring_secret(user: &str, token: &str) -> Result<(), String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return delete_keyring_secret(user);
+    }
+
+    let entry = keyring_entry(user)?;
+    entry
+        .set_password(trimmed)
+        .map_err(|e| format!("Falha ao salvar token no cofre do sistema: {e}"))
+}
+
+#[cfg(not(target_os = "android"))]
+fn get_keyring_secret(user: &str) -> Result<String, String> {
+    let entry = keyring_entry(user)?;
+    match entry.get_password() {
+        Ok(secret) => Ok(secret),
+        Err(keyring::Error::NoEntry) => Ok(String::new()),
+        Err(e) => Err(format!("Falha ao ler token do cofre do sistema: {e}")),
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn delete_keyring_secret(user: &str) -> Result<(), String> {
+    let entry = keyring_entry(user)?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(format!("Falha ao remover token do cofre do sistema: {e}")),
+    }
 }
 
 /// Salva ou atualiza o token da API brapi.dev no Gerenciador de Credenciais nativo do Windows.
@@ -277,15 +316,7 @@ fn brapi_keyring_entry() -> Result<keyring::Entry, String> {
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
 fn save_api_token(token: String) -> Result<(), String> {
-    let trimmed = token.trim();
-    if trimmed.is_empty() {
-        return delete_api_token();
-    }
-
-    let entry = brapi_keyring_entry()?;
-    entry
-        .set_password(trimmed)
-        .map_err(|e| format!("Falha ao salvar token no cofre do sistema: {e}"))
+    save_keyring_secret(KEYRING_BRAPI_USER, &token)
 }
 
 /// No Android, retorna `Ok(())` sem erro para que o frontend use o armazenamento local isolado do dispositivo.
@@ -299,12 +330,7 @@ fn save_api_token(_token: String) -> Result<(), String> {
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
 fn get_api_token() -> Result<String, String> {
-    let entry = brapi_keyring_entry()?;
-    match entry.get_password() {
-        Ok(secret) => Ok(secret),
-        Err(keyring::Error::NoEntry) => Ok(String::new()),
-        Err(e) => Err(format!("Falha ao ler token do cofre do sistema: {e}")),
-    }
+    get_keyring_secret(KEYRING_BRAPI_USER)
 }
 
 /// No Android, retorna `""` sem erro para que o frontend leia automaticamente do armazenamento local isolado.
@@ -318,11 +344,7 @@ fn get_api_token() -> Result<String, String> {
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
 fn delete_api_token() -> Result<(), String> {
-    let entry = brapi_keyring_entry()?;
-    match entry.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(e) => Err(format!("Falha ao remover token do cofre do sistema: {e}")),
-    }
+    delete_keyring_secret(KEYRING_BRAPI_USER)
 }
 
 /// No Android, retorna `Ok(())` sem erro (a remoção ocorre no armazenamento local isolado do dispositivo).
@@ -330,6 +352,480 @@ fn delete_api_token() -> Result<(), String> {
 #[tauri::command]
 fn delete_api_token() -> Result<(), String> {
     Ok(())
+}
+
+/// Salva ou atualiza o Personal Access Token (PAT) do GitHub Vault no Gerenciador de Credenciais nativo.
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+fn save_github_token(token: String) -> Result<(), String> {
+    save_keyring_secret(KEYRING_GITHUB_USER, &token)
+}
+
+/// No Android, retorna `Ok(())` sem erro para que o frontend utilize `macrofolio_secure_github_token`.
+#[cfg(target_os = "android")]
+#[tauri::command]
+fn save_github_token(_token: String) -> Result<(), String> {
+    Ok(())
+}
+
+/// Recupera o Personal Access Token do GitHub Vault do cofre nativo (retorna string vazia se não configurado).
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+fn get_github_token() -> Result<String, String> {
+    get_keyring_secret(KEYRING_GITHUB_USER)
+}
+
+/// No Android, retorna `""` sem erro para que o frontend leia `macrofolio_secure_github_token`.
+#[cfg(target_os = "android")]
+#[tauri::command]
+fn get_github_token() -> Result<String, String> {
+    Ok(String::new())
+}
+
+/// Remove o Personal Access Token do GitHub Vault do cofre nativo (ignora se já não existir).
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+fn delete_github_token() -> Result<(), String> {
+    delete_keyring_secret(KEYRING_GITHUB_USER)
+}
+
+/// No Android, retorna `Ok(())` sem erro.
+#[cfg(target_os = "android")]
+#[tauri::command]
+fn delete_github_token() -> Result<(), String> {
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct GitHubVaultFileResult {
+    exists: bool,
+    sha: Option<String>,
+    content_json: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct GitHubVaultPutResult {
+    sha: String,
+    commit_sha: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct GitHubRepoAccessResult {
+    ok: bool,
+    repo_private: bool,
+    file_exists: bool,
+    sha: Option<String>,
+    default_branch: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubApiContentResponse {
+    sha: String,
+    content: Option<String>,
+    encoding: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubApiPutResponse {
+    content: Option<GitHubApiShaNode>,
+    commit: Option<GitHubApiShaNode>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubApiShaNode {
+    sha: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubApiRepoResponse {
+    private: Option<bool>,
+    default_branch: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubApiErrorBody {
+    message: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct GitHubApiPutPayload<'a> {
+    message: &'a str,
+    content: String,
+    branch: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sha: Option<&'a str>,
+}
+
+fn validate_github_segment(value: &str, field_name: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(format!("{field_name} inválido para repositório GitHub."));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_github_branch(branch: &str) -> Result<String, String> {
+    let trimmed = branch.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("Nome da branch inválido.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_github_path(path: &str) -> Result<String, String> {
+    let trimmed = path.trim().trim_start_matches('/');
+    if trimmed.is_empty() {
+        return Err("Caminho do arquivo no repositório não pode estar vazio.".to_string());
+    }
+    let segments: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() || segments.iter().any(|s| *s == "." || *s == "..") {
+        return Err("Caminho do arquivo no GitHub contém segmentos inválidos.".to_string());
+    }
+    Ok(segments.join("/"))
+}
+
+fn build_github_repo_url(owner: &str, repo: &str) -> Result<reqwest::Url, String> {
+    let mut url = reqwest::Url::parse("https://api.github.com")
+        .map_err(|e| format!("Erro interno ao montar URL da API do GitHub: {e}"))?;
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| "Erro interno ao montar caminho da API do GitHub.".to_string())?;
+        segments.push("repos");
+        segments.push(owner);
+        segments.push(repo);
+    }
+    Ok(url)
+}
+
+fn build_github_contents_url(
+    owner: &str,
+    repo: &str,
+    path: &str,
+    branch_ref: Option<&str>,
+) -> Result<reqwest::Url, String> {
+    let mut url = build_github_repo_url(owner, repo)?;
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| "Erro interno ao montar caminho do arquivo no GitHub.".to_string())?;
+        segments.push("contents");
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            segments.push(seg);
+        }
+    }
+    if let Some(branch) = branch_ref {
+        url.query_pairs_mut().append_pair("ref", branch);
+    }
+    Ok(url)
+}
+
+fn extract_github_error_message(body: &str) -> Option<String> {
+    serde_json::from_str::<GitHubApiErrorBody>(body)
+        .ok()
+        .and_then(|parsed| parsed.message)
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+}
+
+fn decode_github_base64_utf8(encoded: &str) -> Result<String, String> {
+    let compact: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
+    let bytes = BASE64_STANDARD
+        .decode(compact.as_bytes())
+        .map_err(|e| format!("Falha ao decodificar Base64 do GitHub: {e}"))?;
+    String::from_utf8(bytes)
+        .map_err(|e| format!("Conteúdo do arquivo no GitHub não é UTF-8 válido: {e}"))
+}
+
+/// Busca um arquivo JSON na GitHub Contents API (`GET /repos/{owner}/{repo}/contents/{path}?ref={branch}`).
+/// Decodifica o Base64 em UTF-8 e retorna `exists: false` em caso de HTTP 404 (arquivo/repositório novo).
+#[tauri::command]
+async fn github_get_vault_file(
+    owner: String,
+    repo: String,
+    branch: String,
+    path: String,
+    token: String,
+) -> Result<GitHubVaultFileResult, String> {
+    let owner = validate_github_segment(&owner, "Owner")?;
+    let repo = validate_github_segment(&repo, "Repositório")?;
+    let branch = validate_github_branch(&branch)?;
+    let path = validate_github_path(&path)?;
+    let token = token.trim();
+    if token.is_empty() {
+        return Err("Token de acesso pessoal (PAT) do GitHub não informado.".to_string());
+    }
+
+    let url = build_github_contents_url(&owner, &repo, &path, Some(&branch))?;
+    let response = get_http_client()
+        .get(url)
+        .timeout(Duration::from_secs(15))
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+        .header(reqwest::header::USER_AGENT, GITHUB_USER_AGENT)
+        .send()
+        .await
+        .map_err(|e| format!("Erro de conexão com o GitHub: {e}"))?;
+
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(GitHubVaultFileResult {
+            exists: false,
+            sha: None,
+            content_json: None,
+        });
+    }
+
+    let body = response
+        .text()
+        .await
+        .map_err(|e| format!("Erro ao ler resposta do GitHub: {e}"))?;
+
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("Token GitHub inválido ou expirado (HTTP 401).".to_string());
+    }
+    if status == reqwest::StatusCode::FORBIDDEN {
+        let detail = extract_github_error_message(&body)
+            .unwrap_or_else(|| "Sem permissão de leitura no repositório".to_string());
+        return Err(format!("Acesso negado pelo GitHub (HTTP 403): {detail}"));
+    }
+    if !status.is_success() {
+        let detail = extract_github_error_message(&body)
+            .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+        return Err(format!(
+            "Falha ao ler cofre no GitHub (HTTP {}): {detail}",
+            status.as_u16()
+        ));
+    }
+
+    let parsed: GitHubApiContentResponse = serde_json::from_str(&body).map_err(|_| {
+        "Resposta inesperada do GitHub (verifique se o caminho aponta para um arquivo JSON)."
+            .to_string()
+    })?;
+
+    if let Some(ref enc) = parsed.encoding {
+        if !enc.eq_ignore_ascii_case("base64") {
+            return Err(format!(
+                "Codificação não suportada pelo GitHub Vault: {enc}"
+            ));
+        }
+    }
+
+    let raw_b64 = parsed.content.ok_or_else(|| {
+        "O arquivo no GitHub não retornou conteúdo inline (arquivo muito grande ou vazio)."
+            .to_string()
+    })?;
+    let decoded = decode_github_base64_utf8(&raw_b64)?;
+
+    Ok(GitHubVaultFileResult {
+        exists: true,
+        sha: Some(parsed.sha),
+        content_json: Some(decoded),
+    })
+}
+
+/// Grava/atualiza o arquivo JSON na GitHub Contents API (`PUT /repos/{owner}/{repo}/contents/{path}`)
+/// codificando em Base64 UTF-8 com trava otimista via `sha` (retorna `CONFLICT:` em HTTP 409/422).
+#[tauri::command]
+async fn github_put_vault_file(
+    owner: String,
+    repo: String,
+    branch: String,
+    path: String,
+    token: String,
+    content_json: String,
+    sha: Option<String>,
+    commit_message: String,
+) -> Result<GitHubVaultPutResult, String> {
+    let owner = validate_github_segment(&owner, "Owner")?;
+    let repo = validate_github_segment(&repo, "Repositório")?;
+    let branch = validate_github_branch(&branch)?;
+    let path = validate_github_path(&path)?;
+    let token = token.trim();
+    if token.is_empty() {
+        return Err("Token de acesso pessoal (PAT) do GitHub não informado.".to_string());
+    }
+
+    let clean_message = {
+        let trimmed = commit_message.trim();
+        if trimmed.is_empty() {
+            "sync: atualização MacroFolio"
+        } else {
+            trimmed
+        }
+    };
+    let clean_sha = sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    let encoded_content = BASE64_STANDARD.encode(content_json.as_bytes());
+    let payload = GitHubApiPutPayload {
+        message: clean_message,
+        content: encoded_content,
+        branch: &branch,
+        sha: clean_sha,
+    };
+
+    let url = build_github_contents_url(&owner, &repo, &path, None)?;
+    let response = get_http_client()
+        .put(url)
+        .timeout(Duration::from_secs(20))
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+        .header(reqwest::header::USER_AGENT, GITHUB_USER_AGENT)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("Erro de conexão ao enviar carteira ao GitHub: {e}"))?;
+
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .map_err(|e| format!("Erro ao ler confirmação de envio do GitHub: {e}"))?;
+
+    if status == reqwest::StatusCode::CONFLICT
+        || status == reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    {
+        let detail = extract_github_error_message(&body)
+            .unwrap_or_else(|| "SHA remoto divergente".to_string());
+        return Err(format!(
+            "CONFLICT: HTTP {} — O arquivo no GitHub foi alterado por outro dispositivo ({detail}).",
+            status.as_u16()
+        ));
+    }
+
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("Token GitHub inválido ou expirado (HTTP 401).".to_string());
+    }
+    if status == reqwest::StatusCode::FORBIDDEN {
+        let detail = extract_github_error_message(&body).unwrap_or_else(|| {
+            "Verifique se o Fine-Grained Token possui permissão Contents: Read and write"
+                .to_string()
+        });
+        return Err(format!("Permissão negada pelo GitHub (HTTP 403): {detail}"));
+    }
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Err(format!(
+            "Repositório {owner}/{repo} ou branch '{branch}' não encontrados (HTTP 404)."
+        ));
+    }
+    if !status.is_success() {
+        let detail = extract_github_error_message(&body)
+            .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+        return Err(format!(
+            "Falha ao gravar no GitHub (HTTP {}): {detail}",
+            status.as_u16()
+        ));
+    }
+
+    let parsed: GitHubApiPutResponse = serde_json::from_str(&body)
+        .map_err(|e| format!("Falha ao interpretar retorno do GitHub após envio: {e}"))?;
+
+    let new_sha = parsed
+        .content
+        .and_then(|node| node.sha)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "GitHub não retornou o novo SHA do arquivo após gravação.".to_string())?;
+
+    let commit_sha = parsed.commit.and_then(|node| node.sha);
+
+    Ok(GitHubVaultPutResult {
+        sha: new_sha,
+        commit_sha,
+    })
+}
+
+/// Valida acesso ao repositório privado no GitHub e verifica se o arquivo do cofre já existe na branch informada.
+#[tauri::command]
+async fn github_check_repo_access(
+    owner: String,
+    repo: String,
+    branch: String,
+    path: String,
+    token: String,
+) -> Result<GitHubRepoAccessResult, String> {
+    let owner_clean = validate_github_segment(&owner, "Owner")?;
+    let repo_clean = validate_github_segment(&repo, "Repositório")?;
+    let branch_clean = validate_github_branch(&branch)?;
+    let path_clean = validate_github_path(&path)?;
+    let token_clean = token.trim();
+    if token_clean.is_empty() {
+        return Err("Informe o Fine-Grained Token (PAT) do GitHub.".to_string());
+    }
+
+    let repo_url = build_github_repo_url(&owner_clean, &repo_clean)?;
+    let response = get_http_client()
+        .get(repo_url)
+        .timeout(Duration::from_secs(15))
+        .header(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {token_clean}"),
+        )
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+        .header(reqwest::header::USER_AGENT, GITHUB_USER_AGENT)
+        .send()
+        .await
+        .map_err(|e| format!("Erro de conexão com o GitHub: {e}"))?;
+
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .map_err(|e| format!("Erro ao ler dados do repositório no GitHub: {e}"))?;
+
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("Token GitHub inválido ou expirado (HTTP 401).".to_string());
+    }
+    if status == reqwest::StatusCode::FORBIDDEN {
+        let detail = extract_github_error_message(&body)
+            .unwrap_or_else(|| "Verifique permissões Contents (Read and write)".to_string());
+        return Err(format!("Acesso negado ao repositório (HTTP 403): {detail}"));
+    }
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Err(format!(
+            "Repositório {owner_clean}/{repo_clean} não encontrado ou token sem acesso (HTTP 404)."
+        ));
+    }
+    if !status.is_success() {
+        let detail = extract_github_error_message(&body)
+            .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+        return Err(format!(
+            "Erro ao validar repositório no GitHub (HTTP {}): {detail}",
+            status.as_u16()
+        ));
+    }
+
+    let repo_meta = serde_json::from_str::<GitHubApiRepoResponse>(&body).ok();
+    let file_probe = github_get_vault_file(
+        owner_clean,
+        repo_clean,
+        branch_clean,
+        path_clean,
+        token_clean.to_string(),
+    )
+    .await?;
+
+    Ok(GitHubRepoAccessResult {
+        ok: true,
+        repo_private: repo_meta.as_ref().and_then(|r| r.private).unwrap_or(true),
+        file_exists: file_probe.exists,
+        sha: file_probe.sha,
+        default_branch: repo_meta.and_then(|r| r.default_branch),
+    })
 }
 
 /// Carrega o estado da carteira do disco (`app_data_dir()/portfolio-data.json`),
@@ -624,6 +1120,12 @@ pub fn run() {
             save_api_token,
             get_api_token,
             delete_api_token,
+            save_github_token,
+            get_github_token,
+            delete_github_token,
+            github_get_vault_file,
+            github_put_vault_file,
+            github_check_repo_access,
             load_portfolio_file,
             save_portfolio_file,
             clear_portfolio_files

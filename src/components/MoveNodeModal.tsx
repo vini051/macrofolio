@@ -1,5 +1,5 @@
 import { FolderInput, X } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { collectAllCategories, findParentId, isDescendant } from '../engine/treeEngine'
 import type { CategoryNode, PortfolioNode } from '../types/portfolio'
 
@@ -24,11 +24,9 @@ export function MoveNodeModal({ root, node, onClose, onMove }: MoveNodeModalProp
       )
     : []
 
-  useEffect(() => {
-    if (node && validTargets.length > 0) {
-      setSelectedParentId(validTargets[0].id)
-    }
-  }, [node?.id])
+  const effectiveSelectedParentId = validTargets.some((t) => t.id === selectedParentId)
+    ? selectedParentId
+    : (validTargets[0]?.id ?? '')
 
   if (!node) return null
 
@@ -70,7 +68,7 @@ export function MoveNodeModal({ root, node, onClose, onMove }: MoveNodeModalProp
                 Selecione a categoria de destino
               </label>
               <select
-                value={selectedParentId}
+                value={effectiveSelectedParentId}
                 onChange={(e) => setSelectedParentId(e.target.value)}
                 className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-3 py-2 text-sm text-[var(--text-primary)] outline-none focus:border-emerald-500"
               >
@@ -93,8 +91,8 @@ export function MoveNodeModal({ root, node, onClose, onMove }: MoveNodeModalProp
               <button
                 type="button"
                 onClick={() => {
-                  if (selectedParentId) {
-                    onMove(node.id, selectedParentId)
+                  if (effectiveSelectedParentId) {
+                    onMove(node.id, effectiveSelectedParentId)
                     onClose()
                   }
                 }}

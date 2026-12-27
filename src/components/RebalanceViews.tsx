@@ -15,7 +15,7 @@ import {
   MASK_BRL,
   MASK_DOTS,
   usePrivacy,
-} from '../context/PrivacyContext'
+} from '../context/privacy'
 import {
   Decimal,
   d,

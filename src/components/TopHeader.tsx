@@ -11,9 +11,12 @@ import {
   Unlock,
 } from 'lucide-react'
 import { useState } from 'react'
-import { MaskedValue, usePrivacy } from '../context/PrivacyContext'
+import { usePrivacy } from '../context/privacy'
+import { MaskedValue } from '../context/PrivacyContext'
 import { formatBRL, parseLocaleNumber } from '../engine/decimal'
+import type { VaultSyncStatus } from '../services/githubVaultSync'
 import type { PriceSource, TargetLockMode } from '../types/portfolio'
+import { CloudSyncButton } from './CloudSyncButton'
 
 export type PrimarySection = 'portfolio' | 'dashboard'
 
@@ -25,11 +28,15 @@ interface TopHeaderProps {
   usdBrlSource: PriceSource
   lastQuotesUpdatedAt?: string
   isSyncingQuotes: boolean
+  syncStatus: VaultSyncStatus
+  lastSyncedAt: string | null
+  syncError: string | null
   targetLockMode: TargetLockMode
   theme: 'dark' | 'light'
   leafCount: number
   isTreeValid: boolean
   onSyncQuotes: () => void
+  onCloudSyncClick: () => void
   onManualUsdBrlChange: (rate: number) => void
   onToggleTargetLockMode: () => void
   onToggleTheme: () => void
@@ -54,11 +61,15 @@ export function TopHeader({
   usdBrlSource,
   lastQuotesUpdatedAt,
   isSyncingQuotes,
+  syncStatus,
+  lastSyncedAt,
+  syncError,
   targetLockMode,
   theme,
   leafCount,
   isTreeValid,
   onSyncQuotes,
+  onCloudSyncClick,
   onManualUsdBrlChange,
   onToggleTargetLockMode,
   onToggleTheme,
@@ -229,6 +240,13 @@ export function TopHeader({
             />
             <span>{isSyncingQuotes ? 'Atualizando...' : 'Atualizar Cotações'}</span>
           </button>
+
+          <CloudSyncButton
+            status={syncStatus}
+            lastSyncedAt={lastSyncedAt}
+            lastError={syncError}
+            onClick={onCloudSyncClick}
+          />
 
           <button
             id="btn-toggle-lock-mode"

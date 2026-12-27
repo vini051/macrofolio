@@ -34,7 +34,7 @@ import {
   formatMaybeMaskedGap,
   formatMaybeMaskedUSD,
   formatMaybeMaskedUnits,
-} from '../../context/PrivacyContext'
+} from '../../context/privacy'
 
 describe('Hierarchical Portfolio Calculation Engine (Demo Portfolio)', () => {
   it('validates demo portfolio structure, exact 100% sums, and BRL/USD consolidation', () => {

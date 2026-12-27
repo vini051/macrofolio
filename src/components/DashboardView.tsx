@@ -11,7 +11,7 @@ import {
   TrendingUp,
   X,
 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import {
   Bar,
   BarChart,
@@ -39,7 +39,7 @@ import {
   type RealVsTargetDatum,
   type SectorExposureDatum,
 } from '../engine/analyticsEngine'
-import { usePrivacy } from '../context/PrivacyContext'
+import { usePrivacy } from '../context/privacy'
 import {
   formatBRL,
   formatPct,
@@ -219,12 +219,7 @@ export function DashboardView({
         : null,
     [sectorData, selectedSector],
   )
-
-  useEffect(() => {
-    if (selectedSector && !sectorData.some((s) => s.sector === selectedSector)) {
-      setSelectedSector(null)
-    }
-  }, [sectorData, selectedSector])
+  const effectiveSelectedSector = activeSectorObj?.sector ?? null
 
   const handleToggleSector = (sectorName: string) => {
     setSelectedSector((prev) => (prev === sectorName ? null : sectorName))
@@ -797,7 +792,7 @@ export function DashboardView({
               // Clear filter if user clicked empty SVG canvas outside any bar rectangle
               const target = e.target as Element | null
               if (
-                selectedSector &&
+                effectiveSelectedSector &&
                 target &&
                 !target.closest('.recharts-bar-rectangle')
               ) {
@@ -852,8 +847,8 @@ export function DashboardView({
                   }}
                 >
                   {sectorData.map((entry, idx) => {
-                    const isSelected = selectedSector === entry.sector
-                    const dimmed = selectedSector !== null && !isSelected
+                    const isSelected = effectiveSelectedSector === entry.sector
+                    const dimmed = effectiveSelectedSector !== null && !isSelected
                     return (
                       <Cell
                         key={entry.sector}

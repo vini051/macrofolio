@@ -14,11 +14,10 @@ import {
   Wand2,
 } from 'lucide-react'
 import { useState } from 'react'
-import { MASK_DOTS, usePrivacy } from '../context/PrivacyContext'
+import { MASK_DOTS, usePrivacy } from '../context/privacy'
 import {
   formatBRL,
   formatPct,
-  formatUnits,
   parseLocaleNumber,
 } from '../engine/decimal'
 import type { AssetNode, ComputedNode, PortfolioNode } from '../types/portfolio'
@@ -574,5 +573,3 @@ export function AllocationTreeView({
     </div>
   )
 }
-
-export { formatUnits }

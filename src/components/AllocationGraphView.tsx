@@ -34,7 +34,7 @@ import {
   ZoomOut,
 } from 'lucide-react'
 import { createContext, memo, useContext, useMemo, useState } from 'react'
-import { MASK_DOTS, usePrivacy } from '../context/PrivacyContext'
+import { MASK_DOTS, usePrivacy } from '../context/privacy'
 import {
   formatBRL,
   formatPct,
