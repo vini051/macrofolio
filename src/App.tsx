@@ -12,6 +12,7 @@ import {
   Wand2,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { AllocationGraphView } from './components/AllocationGraphView'
 import { AllocationMapView } from './components/AllocationMapView'
 import { AllocationTreeView } from './components/AllocationTreeView'
@@ -68,6 +69,7 @@ import {
   computePortfolioDataFingerprint,
   isVaultConfigured,
   loadGitHubVaultMeta,
+  loadGitHubVaultMetaAsync,
   performAutoPush,
   performManualPull,
   performManualPush,
@@ -75,6 +77,7 @@ import {
   performStartupSyncCheck,
   performTestVaultConnection,
   saveGitHubVaultMeta,
+  saveGitHubVaultMetaAsync,
   snoozeSyncConflict,
   summarizePortfolioVersion,
   type GitHubVaultConfig,
@@ -462,17 +465,20 @@ export function App() {
     ;(async () => {
       let initialState = createSamplePortfolioState()
       let loadedGhToken = ''
-      const loadedMeta = loadGitHubVaultMeta()
+      let loadedMeta = loadGitHubVaultMeta()
 
       try {
-        const [loaded, savedBrapiToken, savedGithubToken] = await Promise.all([
-          loadPortfolioState(),
-          getSecureApiToken(),
-          getSecureGithubToken(),
-        ])
+        const [loaded, savedBrapiToken, savedGithubToken, persistedVaultMeta] =
+          await Promise.all([
+            loadPortfolioState(),
+            getSecureApiToken(),
+            getSecureGithubToken(),
+            loadGitHubVaultMetaAsync(),
+          ])
         if (!active) return
         initialState = sanitizePersistedState(loaded)
         loadedGhToken = savedGithubToken
+        loadedMeta = persistedVaultMeta
         latestStateRef.current = initialState
         setState(initialState)
         setBrapiToken(savedBrapiToken)
@@ -626,6 +632,7 @@ export function App() {
       const trimmed = rawToken.trim()
       try {
         await saveSecureGithubToken(trimmed)
+        await saveGitHubVaultMetaAsync(syncMetaRef.current)
         githubTokenRef.current = trimmed
         setGithubToken(trimmed)
 
@@ -715,6 +722,13 @@ export function App() {
 
   const handleTestGitHubConnection = useCallback(
     async (config: GitHubVaultConfig, token: string) => {
+      const updatedMeta: GitHubVaultSyncMetadata = {
+        ...syncMetaRef.current,
+        config,
+      }
+      commitSyncMeta(updatedMeta)
+      await saveGitHubVaultMetaAsync(updatedMeta)
+
       const result = await performTestVaultConnection({ config, token })
       if (result.ok) {
         const nextStatus: VaultSyncStatus = result.fileExists
@@ -732,7 +746,7 @@ export function App() {
       }
       return { ok: result.ok, message: result.message }
     },
-    [],
+    [commitSyncMeta],
   )
 
   const handleManualGitHubPush = useCallback(
@@ -742,6 +756,8 @@ export function App() {
       const meta = configOverride
         ? { ...syncMetaRef.current, config: configOverride }
         : syncMetaRef.current
+      commitSyncMeta(meta)
+      await saveGitHubVaultMetaAsync(meta)
       const token = (tokenOverride ?? githubTokenRef.current).trim()
 
       syncInFlightRef.current = true
@@ -762,11 +778,12 @@ export function App() {
           notifyUpToDate: true,
           notifyError: true,
         })
+        await saveGitHubVaultMetaAsync(syncMetaRef.current)
       } finally {
         syncInFlightRef.current = false
       }
     },
-    [applySyncOutcome, clearAutoPushTimer],
+    [applySyncOutcome, clearAutoPushTimer, commitSyncMeta],
   )
 
   const handleManualGitHubPull = useCallback(
@@ -776,6 +793,8 @@ export function App() {
       const meta = configOverride
         ? { ...syncMetaRef.current, config: configOverride }
         : syncMetaRef.current
+      commitSyncMeta(meta)
+      await saveGitHubVaultMetaAsync(meta)
       const token = (tokenOverride ?? githubTokenRef.current).trim()
 
       syncInFlightRef.current = true
@@ -797,11 +816,12 @@ export function App() {
           notifyUpToDate: true,
           notifyError: true,
         })
+        await saveGitHubVaultMetaAsync(syncMetaRef.current)
       } finally {
         syncInFlightRef.current = false
       }
     },
-    [applySyncOutcome, clearAutoPushTimer],
+    [applySyncOutcome, clearAutoPushTimer, commitSyncMeta],
   )
 
   const handleCloudSyncClick = useCallback(() => {
@@ -1234,6 +1254,8 @@ export function App() {
     }
   }, [flushPendingSave])
 
+  const themeTransitionTimerRef = useRef<number | null>(null)
+
   useEffect(() => {
     const rootEl = document.documentElement
     if (state.settings.theme === 'dark') {
@@ -1243,11 +1265,76 @@ export function App() {
     }
   }, [state.settings.theme])
 
+  useEffect(() => {
+    return () => {
+      if (themeTransitionTimerRef.current !== null) {
+        window.clearTimeout(themeTransitionTimerRef.current)
+        themeTransitionTimerRef.current = null
+      }
+      document.documentElement.classList.remove('theme-transitioning')
+    }
+  }, [])
+
   const updateSettings = useCallback((patch: Partial<PortfolioSettings>) => {
+    const nextTheme = patch.theme
+    const currentTheme = latestStateRef.current.settings.theme
+    const isThemeSwitch = nextTheme !== undefined && nextTheme !== currentTheme
+
+    if (!isThemeSwitch) {
+      setState((prev) => ({
+        ...prev,
+        settings: sanitizeSettings({ ...prev.settings, ...patch }),
+      }))
+      return
+    }
+
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+
+    const rootEl = document.documentElement
+    const applyStateAndDom = () => {
+      rootEl.classList.toggle('dark', nextTheme === 'dark')
+      flushSync(() => {
+        setState((prev) => ({
+          ...prev,
+          settings: sanitizeSettings({ ...prev.settings, ...patch }),
+        }))
+      })
+    }
+
+    if (prefersReducedMotion) {
+      applyStateAndDom()
+      return
+    }
+
+    const docWithViewTransition = document as Document & {
+      startViewTransition?: (updateCallback: () => void) => unknown
+    }
+
+    if (typeof docWithViewTransition.startViewTransition === 'function') {
+      try {
+        docWithViewTransition.startViewTransition(applyStateAndDom)
+        return
+      } catch {
+        // Fallback to temporary CSS transition class below
+      }
+    }
+
+    if (themeTransitionTimerRef.current !== null) {
+      window.clearTimeout(themeTransitionTimerRef.current)
+    }
+    rootEl.classList.add('theme-transitioning')
+    rootEl.classList.toggle('dark', nextTheme === 'dark')
     setState((prev) => ({
       ...prev,
       settings: sanitizeSettings({ ...prev.settings, ...patch }),
     }))
+    themeTransitionTimerRef.current = window.setTimeout(() => {
+      rootEl.classList.remove('theme-transitioning')
+      themeTransitionTimerRef.current = null
+    }, 300)
   }, [])
 
   const updateUIState = useCallback((patch: Partial<PersistedUIState>) => {

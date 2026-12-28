@@ -2,7 +2,9 @@ import { computePortfolio } from '../engine/treeEngine'
 import {
   isTauriRuntime,
   parsePortfolioBackupJSON,
+  readIndexedDBKey,
   sanitizePersistedState,
+  writeIndexedDBKey,
 } from '../storage/portfolioDb'
 import type {
   AssetNode,
@@ -11,7 +13,9 @@ import type {
   PortfolioNode,
 } from '../types/portfolio'
 
-export const GITHUB_VAULT_META_KEY = 'macrofolio_github_vault_meta_v1'
+export const GITHUB_VAULT_CONFIG_KEY = 'macrofolio_github_vault_config'
+export const GITHUB_VAULT_META_KEY = GITHUB_VAULT_CONFIG_KEY
+const LEGACY_GITHUB_VAULT_META_KEY = 'macrofolio_github_vault_meta_v1'
 export const AUTO_PUSH_DEBOUNCE_MS = 15_000
 
 export type VaultSyncStatus =
@@ -200,46 +204,204 @@ export function sanitizeGitHubVaultConfig(raw: unknown): GitHubVaultConfig {
   }
 }
 
-export function loadGitHubVaultMeta(): GitHubVaultSyncMetadata {
-  try {
-    if (typeof localStorage === 'undefined') return createDefaultSyncMetadata()
-    const raw = localStorage.getItem(GITHUB_VAULT_META_KEY)
-    if (!raw) return createDefaultSyncMetadata()
-    const parsed = JSON.parse(raw) as Record<string, unknown>
-    return {
-      config: sanitizeGitHubVaultConfig(parsed.config),
-      lastSyncedSha:
-        typeof parsed.lastSyncedSha === 'string' && parsed.lastSyncedSha.trim().length > 0
-          ? parsed.lastSyncedSha.trim()
-          : null,
-      lastSyncedAt: typeof parsed.lastSyncedAt === 'string' ? parsed.lastSyncedAt : null,
-      lastSyncedFingerprint:
-        typeof parsed.lastSyncedFingerprint === 'string' ? parsed.lastSyncedFingerprint : null,
-      localModifiedAt:
-        typeof parsed.localModifiedAt === 'string' ? parsed.localModifiedAt : null,
-      isDirty: Boolean(parsed.isDirty),
-    }
-  } catch {
+interface PersistedGitHubVaultRecord {
+  repo: string
+  branch: string
+  path: string
+  autoSync: boolean
+  config: GitHubVaultConfig
+  lastSyncedSha: string | null
+  lastSyncedAt: string | null
+  lastSyncedFingerprint: string | null
+  localModifiedAt: string | null
+  isDirty: boolean
+  savedAt: string
+}
+
+function sanitizeGitHubVaultMeta(raw: unknown): GitHubVaultSyncMetadata {
+  if (!raw || typeof raw !== 'object') {
     return createDefaultSyncMetadata()
+  }
+  const parsed = raw as Record<string, unknown>
+  const nested =
+    parsed.config && typeof parsed.config === 'object'
+      ? (parsed.config as Record<string, unknown>)
+      : {}
+
+  const mergedConfig = sanitizeGitHubVaultConfig({
+    repoFullName:
+      typeof nested.repoFullName === 'string' && nested.repoFullName.trim().length > 0
+        ? nested.repoFullName
+        : typeof parsed.repo === 'string'
+          ? parsed.repo
+          : nested.repoFullName,
+    branch:
+      typeof nested.branch === 'string' && nested.branch.trim().length > 0
+        ? nested.branch
+        : typeof parsed.branch === 'string'
+          ? parsed.branch
+          : nested.branch,
+    filePath:
+      typeof nested.filePath === 'string' && nested.filePath.trim().length > 0
+        ? nested.filePath
+        : typeof parsed.path === 'string'
+          ? parsed.path
+          : nested.filePath,
+    autoSyncEnabled:
+      typeof nested.autoSyncEnabled === 'boolean'
+        ? nested.autoSyncEnabled
+        : typeof parsed.autoSync === 'boolean'
+          ? parsed.autoSync
+          : DEFAULT_GITHUB_VAULT_CONFIG.autoSyncEnabled,
+  })
+
+  return {
+    config: mergedConfig,
+    lastSyncedSha:
+      typeof parsed.lastSyncedSha === 'string' && parsed.lastSyncedSha.trim().length > 0
+        ? parsed.lastSyncedSha.trim()
+        : null,
+    lastSyncedAt: typeof parsed.lastSyncedAt === 'string' ? parsed.lastSyncedAt : null,
+    lastSyncedFingerprint:
+      typeof parsed.lastSyncedFingerprint === 'string' ? parsed.lastSyncedFingerprint : null,
+    localModifiedAt:
+      typeof parsed.localModifiedAt === 'string' ? parsed.localModifiedAt : null,
+    isDirty: Boolean(parsed.isDirty),
   }
 }
 
-export function saveGitHubVaultMeta(meta: GitHubVaultSyncMetadata): void {
+function serializeGitHubVaultMeta(meta: GitHubVaultSyncMetadata): PersistedGitHubVaultRecord {
+  const cleanConfig = sanitizeGitHubVaultConfig(meta.config)
+  return {
+    repo: cleanConfig.repoFullName,
+    branch: cleanConfig.branch,
+    path: cleanConfig.filePath,
+    autoSync: cleanConfig.autoSyncEnabled,
+    config: cleanConfig,
+    lastSyncedSha: meta.lastSyncedSha,
+    lastSyncedAt: meta.lastSyncedAt,
+    lastSyncedFingerprint: meta.lastSyncedFingerprint,
+    localModifiedAt: meta.localModifiedAt,
+    isDirty: Boolean(meta.isDirty),
+    savedAt: new Date().toISOString(),
+  }
+}
+
+function readRawVaultConfigFromLocalStorage(): unknown {
+  try {
+    if (typeof localStorage === 'undefined') return null
+    const primary = localStorage.getItem(GITHUB_VAULT_CONFIG_KEY)
+    if (primary) return JSON.parse(primary)
+    const legacy = localStorage.getItem(LEGACY_GITHUB_VAULT_META_KEY)
+    if (legacy) return JSON.parse(legacy)
+    return null
+  } catch {
+    return null
+  }
+}
+
+function writeVaultRecordToLocalStorage(record: PersistedGitHubVaultRecord): void {
   try {
     if (typeof localStorage === 'undefined') return
-    localStorage.setItem(
-      GITHUB_VAULT_META_KEY,
-      JSON.stringify({
-        config: sanitizeGitHubVaultConfig(meta.config),
-        lastSyncedSha: meta.lastSyncedSha,
-        lastSyncedAt: meta.lastSyncedAt,
-        lastSyncedFingerprint: meta.lastSyncedFingerprint,
-        localModifiedAt: meta.localModifiedAt,
-        isDirty: Boolean(meta.isDirty),
-      }),
-    )
+    localStorage.setItem(GITHUB_VAULT_CONFIG_KEY, JSON.stringify(record))
+    if (localStorage.getItem(LEGACY_GITHUB_VAULT_META_KEY) !== null) {
+      localStorage.removeItem(LEGACY_GITHUB_VAULT_META_KEY)
+    }
   } catch {
     // Ignore storage quota/privacy errors
+  }
+}
+
+function extractRecordTimestamp(raw: unknown): number {
+  if (!raw || typeof raw !== 'object') return 0
+  const r = raw as Record<string, unknown>
+  const candidates = [r.savedAt, r.lastSyncedAt, r.localModifiedAt]
+  let best = 0
+  for (const c of candidates) {
+    if (typeof c === 'string') {
+      const t = Date.parse(c)
+      if (Number.isFinite(t) && t > best) best = t
+    }
+  }
+  return best
+}
+
+export function loadGitHubVaultMeta(): GitHubVaultSyncMetadata {
+  const raw = readRawVaultConfigFromLocalStorage()
+  if (!raw) return createDefaultSyncMetadata()
+  return sanitizeGitHubVaultMeta(raw)
+}
+
+/**
+ * Restores `macrofolio_github_vault_config` from IndexedDB + localStorage mirror
+ * (with automatic migration from legacy key) before the initial Auto-Sync boot check.
+ */
+export async function loadGitHubVaultMetaAsync(): Promise<GitHubVaultSyncMetadata> {
+  const lsRaw = readRawVaultConfigFromLocalStorage()
+  let idbRaw: unknown = null
+  try {
+    idbRaw = await readIndexedDBKey(GITHUB_VAULT_CONFIG_KEY)
+  } catch {
+    idbRaw = null
+  }
+
+  if (!idbRaw && !lsRaw) {
+    return createDefaultSyncMetadata()
+  }
+
+  const idbMeta = idbRaw ? sanitizeGitHubVaultMeta(idbRaw) : null
+  const lsMeta = lsRaw ? sanitizeGitHubVaultMeta(lsRaw) : null
+
+  let chosen: GitHubVaultSyncMetadata
+  if (idbMeta && !lsMeta) {
+    chosen = idbMeta
+  } else if (!idbMeta && lsMeta) {
+    chosen = lsMeta
+  } else if (idbMeta && lsMeta) {
+    const idbHasRepo = idbMeta.config.repoFullName.trim().length > 0
+    const lsHasRepo = lsMeta.config.repoFullName.trim().length > 0
+    if (idbHasRepo && !lsHasRepo) {
+      chosen = idbMeta
+    } else if (!idbHasRepo && lsHasRepo) {
+      chosen = lsMeta
+    } else {
+      const idbTs = extractRecordTimestamp(idbRaw)
+      const lsTs = extractRecordTimestamp(lsRaw)
+      chosen = lsTs > idbTs ? lsMeta : idbMeta
+    }
+  } else {
+    return createDefaultSyncMetadata()
+  }
+
+  // Keep both IndexedDB and localStorage mirrors synchronized
+  const record = serializeGitHubVaultMeta(chosen)
+  writeVaultRecordToLocalStorage(record)
+  if (!idbRaw || chosen !== idbMeta) {
+    try {
+      await writeIndexedDBKey(GITHUB_VAULT_CONFIG_KEY, record)
+    } catch {
+      // Ignore IndexedDB mirror errors
+    }
+  }
+
+  return chosen
+}
+
+export function saveGitHubVaultMeta(meta: GitHubVaultSyncMetadata): void {
+  const record = serializeGitHubVaultMeta(meta)
+  writeVaultRecordToLocalStorage(record)
+  void writeIndexedDBKey(GITHUB_VAULT_CONFIG_KEY, record).catch(() => {
+    // Never propagate unhandled IndexedDB rejections
+  })
+}
+
+export async function saveGitHubVaultMetaAsync(meta: GitHubVaultSyncMetadata): Promise<void> {
+  const record = serializeGitHubVaultMeta(meta)
+  writeVaultRecordToLocalStorage(record)
+  try {
+    await writeIndexedDBKey(GITHUB_VAULT_CONFIG_KEY, record)
+  } catch {
+    // localStorage mirror already persisted synchronously
   }
 }
 

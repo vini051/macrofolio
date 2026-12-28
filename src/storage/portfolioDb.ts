@@ -423,10 +423,11 @@ function openDatabase(): Promise<IDBDatabase> {
   })
 }
 
-async function readFromIndexedDB(): Promise<unknown> {
+export async function readIndexedDBKey<T = unknown>(key: string): Promise<T | null> {
+  if (typeof indexedDB === 'undefined') return null
   const db = await openDatabase()
   try {
-    return await new Promise<unknown>((resolve, reject) => {
+    return await new Promise<T | null>((resolve, reject) => {
       let settled = false
       const timer = globalThis.setTimeout(() => {
         if (settled) return
@@ -444,8 +445,8 @@ async function readFromIndexedDB(): Promise<unknown> {
       try {
         const tx = db.transaction(STORE_NAME, 'readonly')
         const store = tx.objectStore(STORE_NAME)
-        const req = store.get(PRIMARY_KEY)
-        req.onsuccess = () => finish(() => resolve(req.result))
+        const req = store.get(key)
+        req.onsuccess = () => finish(() => resolve((req.result as T | undefined) ?? null))
         req.onerror = () => finish(() => reject(req.error ?? new Error('Erro de leitura no IndexedDB')))
         tx.onabort = () => finish(() => reject(tx.error ?? new Error('Transação abortada no IndexedDB')))
       } catch (err) {
@@ -461,7 +462,8 @@ async function readFromIndexedDB(): Promise<unknown> {
   }
 }
 
-async function writeToIndexedDB(state: PersistedPortfolioState): Promise<void> {
+export async function writeIndexedDBKey(key: string, value: unknown): Promise<void> {
+  if (typeof indexedDB === 'undefined') return
   const db = await openDatabase()
   try {
     await new Promise<void>((resolve, reject) => {
@@ -482,7 +484,7 @@ async function writeToIndexedDB(state: PersistedPortfolioState): Promise<void> {
       try {
         const tx = db.transaction(STORE_NAME, 'readwrite')
         const store = tx.objectStore(STORE_NAME)
-        const req = store.put(state, PRIMARY_KEY)
+        const req = store.put(value, key)
         req.onsuccess = () => finish(() => resolve())
         req.onerror = () => finish(() => reject(req.error ?? new Error('Erro de gravação no IndexedDB')))
         tx.onabort = () => finish(() => reject(tx.error ?? new Error('Transação abortada no IndexedDB')))
@@ -497,6 +499,14 @@ async function writeToIndexedDB(state: PersistedPortfolioState): Promise<void> {
       // Ignore close errors
     }
   }
+}
+
+async function readFromIndexedDB(): Promise<unknown> {
+  return readIndexedDBKey(PRIMARY_KEY)
+}
+
+async function writeToIndexedDB(state: PersistedPortfolioState): Promise<void> {
+  return writeIndexedDBKey(PRIMARY_KEY, state)
 }
 
 function readFromLocalStorage(): unknown {

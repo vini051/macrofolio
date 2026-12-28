@@ -12,6 +12,8 @@ import {
   buildVaultSyncPayload,
   computePortfolioDataFingerprint,
   createDefaultSyncMetadata,
+  GITHUB_VAULT_CONFIG_KEY,
+  loadGitHubVaultMetaAsync,
   parseRepoFullName,
   parseVaultSyncPayload,
   performAutoPush,
@@ -20,6 +22,7 @@ import {
   performSmartSync,
   performStartupSyncCheck,
   performTestVaultConnection,
+  saveGitHubVaultMetaAsync,
   snoozeSyncConflict,
   type GitHubVaultSyncMetadata,
   type GitHubVaultTransport,
@@ -451,5 +454,72 @@ describe('GitHub Vault Sync engine & state machine', () => {
     expect(conn.ok).toBe(true)
     expect(conn.fileExists).toBe(true)
     expect(conn.message).toContain('repositório privado')
+  })
+
+  it('persists and restores macrofolio_github_vault_config fields and migrates legacy key cleanly', async () => {
+    const store = new Map<string, string>()
+    Object.defineProperty(globalThis, 'localStorage', {
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, v)
+        },
+        removeItem: (k: string) => {
+          store.delete(k)
+        },
+      },
+      configurable: true,
+      writable: true,
+    })
+
+    const savedMeta = makeConfiguredMeta({
+      config: {
+        repoFullName: 'vini/macrofolio-vault',
+        branch: 'production',
+        filePath: 'vault/carteira.json',
+        autoSyncEnabled: false,
+      },
+      lastSyncedSha: 'abc1234def5678',
+      lastSyncedAt: '2026-12-28T10:30:00.000Z',
+    })
+
+    await saveGitHubVaultMetaAsync(savedMeta)
+
+    const rawStored = store.get(GITHUB_VAULT_CONFIG_KEY)
+    expect(rawStored).toBeDefined()
+    const parsedStored = JSON.parse(rawStored!) as Record<string, unknown>
+    expect(parsedStored.repo).toBe('vini/macrofolio-vault')
+    expect(parsedStored.branch).toBe('production')
+    expect(parsedStored.path).toBe('vault/carteira.json')
+    expect(parsedStored.autoSync).toBe(false)
+    expect(parsedStored.lastSyncedSha).toBe('abc1234def5678')
+    expect(parsedStored.lastSyncedAt).toBe('2026-12-28T10:30:00.000Z')
+
+    const restored = await loadGitHubVaultMetaAsync()
+    expect(restored.config).toEqual(savedMeta.config)
+    expect(restored.lastSyncedSha).toBe('abc1234def5678')
+    expect(restored.lastSyncedAt).toBe('2026-12-28T10:30:00.000Z')
+
+    // Legacy v1 key migration into macrofolio_github_vault_config
+    store.clear()
+    store.set(
+      'macrofolio_github_vault_meta_v1',
+      JSON.stringify({
+        config: {
+          repoFullName: 'legacy/vault-repo',
+          branch: 'main',
+          filePath: 'macrofolio-vault.json',
+          autoSyncEnabled: true,
+        },
+        lastSyncedSha: 'legacy_sha_999',
+        lastSyncedAt: '2026-12-27T12:00:00.000Z',
+      }),
+    )
+
+    const migrated = await loadGitHubVaultMetaAsync()
+    expect(migrated.config.repoFullName).toBe('legacy/vault-repo')
+    expect(migrated.lastSyncedSha).toBe('legacy_sha_999')
+    expect(store.has(GITHUB_VAULT_CONFIG_KEY)).toBe(true)
+    expect(store.has('macrofolio_github_vault_meta_v1')).toBe(false)
   })
 })
