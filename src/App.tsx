@@ -19,6 +19,7 @@ import { AllocationTreeView } from './components/AllocationTreeView'
 import { ClearPortfolioModal } from './components/ClearPortfolioModal'
 import { ContributionBar } from './components/ContributionBar'
 import { DashboardView } from './components/DashboardView'
+import { IntegrationsHubModal } from './components/IntegrationsHubModal'
 import {
   MobileBottomNav,
   MobileFabSpeedDial,
@@ -65,6 +66,15 @@ import {
   updateNodeTargetPct,
 } from './engine/treeEngine'
 import {
+  applyCustodyDiffToTree,
+  loadIntegrationsConfigAsync,
+  loadIntegrationsConfigSync,
+  saveIntegrationsConfig,
+  type CustodyDiffRow,
+  type CustodyIntegrationsConfig,
+  type CustodyProvider,
+} from './services/custodyIntegrations'
+import {
   AUTO_PUSH_DEBOUNCE_MS,
   computePortfolioDataFingerprint,
   isVaultConfigured,
@@ -100,9 +110,11 @@ import {
 import {
   getSecureApiToken,
   getSecureGithubToken,
+  getSecureIbkrToken,
   getSecureVaultKind,
   saveSecureApiToken,
   saveSecureGithubToken,
+  saveSecureIbkrToken,
 } from './storage/secureVault'
 import type {
   AssetNode,
@@ -165,6 +177,10 @@ export function App() {
   const [hydrated, setHydrated] = useState(false)
   const [brapiToken, setBrapiToken] = useState<string>('')
   const [githubToken, setGithubToken] = useState<string>('')
+  const [ibkrToken, setIbkrToken] = useState<string>('')
+  const [integrationsConfig, setIntegrationsConfig] = useState<CustodyIntegrationsConfig>(() =>
+    loadIntegrationsConfigSync(),
+  )
   const [syncMeta, setSyncMeta] = useState<GitHubVaultSyncMetadata>(() => loadGitHubVaultMeta())
   const [syncStatus, setSyncStatus] = useState<VaultSyncStatus>('unconfigured')
   const [syncError, setSyncError] = useState<string | null>(null)
@@ -211,6 +227,7 @@ export function App() {
   const [nodeModal, setNodeModal] = useState<NodeModalState>({ open: false })
   const [movingNode, setMovingNode] = useState<PortfolioNode | null>(null)
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false)
+  const [integrationsOpen, setIntegrationsOpen] = useState<boolean>(false)
   const [clearModalOpen, setClearModalOpen] = useState<boolean>(false)
   const [toast, setToast] = useState<ToastMessage | null>(null)
   const [flashedAssetIds, setFlashedAssetIds] = useState<Set<string>>(new Set())
@@ -218,6 +235,7 @@ export function App() {
   const latestStateRef = useRef<PersistedPortfolioState>(state)
   const syncMetaRef = useRef<GitHubVaultSyncMetadata>(syncMeta)
   const githubTokenRef = useRef<string>(githubToken)
+  const integrationsConfigRef = useRef<CustodyIntegrationsConfig>(integrationsConfig)
   const syncStatusRef = useRef<VaultSyncStatus>(syncStatus)
   const conflictSnoozedRef = useRef<boolean>(false)
   const syncInFlightRef = useRef<boolean>(false)
@@ -238,6 +256,10 @@ export function App() {
   useEffect(() => {
     githubTokenRef.current = githubToken
   }, [githubToken])
+
+  useEffect(() => {
+    integrationsConfigRef.current = integrationsConfig
+  }, [integrationsConfig])
 
   useEffect(() => {
     syncStatusRef.current = syncStatus
@@ -468,13 +490,21 @@ export function App() {
       let loadedMeta = loadGitHubVaultMeta()
 
       try {
-        const [loaded, savedBrapiToken, savedGithubToken, persistedVaultMeta] =
-          await Promise.all([
-            loadPortfolioState(),
-            getSecureApiToken(),
-            getSecureGithubToken(),
-            loadGitHubVaultMetaAsync(),
-          ])
+        const [
+          loaded,
+          savedBrapiToken,
+          savedGithubToken,
+          savedIbkrToken,
+          persistedVaultMeta,
+          persistedIntegrationsConfig,
+        ] = await Promise.all([
+          loadPortfolioState(),
+          getSecureApiToken(),
+          getSecureGithubToken(),
+          getSecureIbkrToken(),
+          loadGitHubVaultMetaAsync(),
+          loadIntegrationsConfigAsync(),
+        ])
         if (!active) return
         initialState = sanitizePersistedState(loaded)
         loadedGhToken = savedGithubToken
@@ -483,6 +513,9 @@ export function App() {
         setState(initialState)
         setBrapiToken(savedBrapiToken)
         setGithubToken(savedGithubToken)
+        setIbkrToken(savedIbkrToken)
+        integrationsConfigRef.current = persistedIntegrationsConfig
+        setIntegrationsConfig(persistedIntegrationsConfig)
         githubTokenRef.current = savedGithubToken
       } catch {
         if (!active) return
@@ -623,6 +656,91 @@ export function App() {
           'warning',
         )
       }
+    },
+    [showToast],
+  )
+
+  const handleSaveIbkrToken = useCallback(
+    async (rawToken: string) => {
+      const trimmed = rawToken.trim()
+      try {
+        await saveSecureIbkrToken(trimmed)
+        setIbkrToken(trimmed)
+        const vaultKind = getSecureVaultKind()
+        showToast(
+          trimmed
+            ? vaultKind === 'windows'
+              ? 'Flex Token IBKR salvo no Gerenciador de Credenciais do Windows!'
+              : vaultKind === 'android'
+                ? 'Flex Token IBKR salvo com criptografia no Android Keystore!'
+                : 'Flex Token IBKR salvo com segurança no armazenamento isolado local.'
+            : 'Flex Token IBKR removido do cofre de credenciais.',
+          'success',
+        )
+      } catch (err) {
+        showToast(
+          err instanceof Error
+            ? `Falha ao salvar token IBKR no cofre: ${err.message}`
+            : 'Não foi possível salvar o token IBKR no cofre.',
+          'warning',
+        )
+        throw err
+      }
+    },
+    [showToast],
+  )
+
+  const handleUpdateIntegrationsConfig = useCallback(
+    async (patch: Partial<CustodyIntegrationsConfig>) => {
+      const next: CustodyIntegrationsConfig = {
+        ...integrationsConfigRef.current,
+        ...patch,
+      }
+      integrationsConfigRef.current = next
+      setIntegrationsConfig(next)
+      await saveIntegrationsConfig(next)
+    },
+    [],
+  )
+
+  const handleApplyCustodyDiff = useCallback(
+    (provider: CustodyProvider, rows: CustodyDiffRow[]) => {
+      const applied = applyCustodyDiffToTree(
+        latestStateRef.current.root,
+        rows,
+        latestStateRef.current.settings.targetLockMode,
+      )
+      if (applied.updatedCount === 0 && applied.addedCount === 0) return
+
+      setState((prev) => ({
+        ...prev,
+        root: applied.nextRoot,
+      }))
+      setShoppingOverrideEntry({ key: '', overrides: {} })
+
+      if (applied.affectedAssetIds.length > 0) {
+        setFlashedAssetIds(new Set(applied.affectedAssetIds))
+        window.setTimeout(() => setFlashedAssetIds(new Set()), 2200)
+      }
+
+      const providerLabel =
+        provider === 'b3'
+          ? 'B3'
+          : provider === 'ibkr'
+            ? 'Interactive Brokers'
+            : 'Bitcoin On-Chain'
+      const parts: string[] = []
+      if (applied.updatedCount > 0) {
+        parts.push(
+          `${applied.updatedCount} ${applied.updatedCount === 1 ? 'posição atualizada' : 'posições atualizadas'}`,
+        )
+      }
+      if (applied.addedCount > 0) {
+        parts.push(
+          `${applied.addedCount} ${applied.addedCount === 1 ? 'novo ativo adicionado' : 'novos ativos adicionados'}`,
+        )
+      }
+      showToast(`Custódia ${providerLabel} aplicada: ${parts.join(' e ')}.`, 'success')
     },
     [showToast],
   )
@@ -960,6 +1078,7 @@ export function App() {
   const overlaySnapshotRef = useRef({
     conflictModalOpen,
     clearModalOpen,
+    integrationsOpen,
     nodeModalOpen: nodeModal.open,
     movingNodeOpen: Boolean(movingNode),
     settingsOpen,
@@ -974,6 +1093,7 @@ export function App() {
     overlaySnapshotRef.current = {
       conflictModalOpen,
       clearModalOpen,
+      integrationsOpen,
       nodeModalOpen: nodeModal.open,
       movingNodeOpen: Boolean(movingNode),
       settingsOpen,
@@ -986,6 +1106,7 @@ export function App() {
   }, [
     conflictModalOpen,
     clearModalOpen,
+    integrationsOpen,
     nodeModal.open,
     movingNode,
     settingsOpen,
@@ -999,6 +1120,7 @@ export function App() {
   const hasInterceptableOverlay = Boolean(
     conflictModalOpen ||
       clearModalOpen ||
+      integrationsOpen ||
       nodeModal.open ||
       movingNode ||
       settingsOpen ||
@@ -1036,6 +1158,7 @@ export function App() {
       const activeCount =
         Number(snap.conflictModalOpen) +
         Number(snap.clearModalOpen) +
+        Number(snap.integrationsOpen) +
         Number(snap.nodeModalOpen) +
         Number(snap.movingNodeOpen) +
         Number(snap.settingsOpen) +
@@ -1052,6 +1175,8 @@ export function App() {
         handleSnoozeConflict()
       } else if (snap.clearModalOpen) {
         setClearModalOpen(false)
+      } else if (snap.integrationsOpen) {
+        setIntegrationsOpen(false)
       } else if (snap.nodeModalOpen) {
         setNodeModal({ open: false })
       } else if (snap.movingNodeOpen) {
@@ -2224,6 +2349,7 @@ export function App() {
                   githubVault={githubVaultBridge}
                   onUpdateSettings={updateSettings}
                   onSaveApiToken={handleSaveApiToken}
+                  onOpenIntegrations={() => setIntegrationsOpen(true)}
                   onExportBackup={handleExportBackup}
                   onImportBackup={handleImportBackup}
                   onRestoreSample={handleRestoreSample}
@@ -2466,10 +2592,23 @@ export function App() {
         onClose={() => setSettingsOpen(false)}
         onUpdateSettings={updateSettings}
         onSaveApiToken={handleSaveApiToken}
+        onOpenIntegrations={() => setIntegrationsOpen(true)}
         onExportBackup={handleExportBackup}
         onImportBackup={handleImportBackup}
         onRestoreSample={handleRestoreSample}
         onRequestClearPortfolio={() => setClearModalOpen(true)}
+      />
+
+      <IntegrationsHubModal
+        open={integrationsOpen}
+        root={state.root}
+        vaultKind={getSecureVaultKind()}
+        ibkrToken={ibkrToken}
+        config={integrationsConfig}
+        onClose={() => setIntegrationsOpen(false)}
+        onSaveIbkrToken={handleSaveIbkrToken}
+        onUpdateConfig={handleUpdateIntegrationsConfig}
+        onApplyDiffRows={handleApplyCustodyDiff}
       />
 
       <ClearPortfolioModal

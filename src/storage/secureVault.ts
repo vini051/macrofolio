@@ -8,6 +8,7 @@ import { isAndroidRuntime, isTauriRuntime } from './portfolioDb'
  */
 export const WEB_ISOLATED_TOKEN_KEY = 'macrofolio_isolated_brapi_token_v1'
 export const GITHUB_ISOLATED_TOKEN_KEY = 'macrofolio_secure_github_token'
+export const IBKR_ISOLATED_TOKEN_KEY = 'macrofolio_secure_ibkr_token'
 
 export type SecureVaultKind = 'windows' | 'android' | 'web'
 
@@ -144,4 +145,16 @@ export async function saveSecureGithubToken(token: string): Promise<void> {
 
 export async function deleteSecureGithubToken(): Promise<void> {
   return deleteTokenByCommands('delete_github_token', GITHUB_ISOLATED_TOKEN_KEY)
+}
+
+export async function getSecureIbkrToken(): Promise<string> {
+  return getTokenByCommands('get_ibkr_token', 'save_ibkr_token', IBKR_ISOLATED_TOKEN_KEY)
+}
+
+export async function saveSecureIbkrToken(token: string): Promise<void> {
+  return saveTokenByCommands('save_ibkr_token', IBKR_ISOLATED_TOKEN_KEY, token)
+}
+
+export async function deleteSecureIbkrToken(): Promise<void> {
+  return deleteTokenByCommands('delete_ibkr_token', IBKR_ISOLATED_TOKEN_KEY)
 }

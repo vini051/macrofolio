@@ -1,5 +1,6 @@
 import {
   AlertCircle,
+  ArrowRight,
   CheckCircle2,
   Cloud,
   CloudDownload,
@@ -8,6 +9,7 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  Link2,
   Moon,
   PlugZap,
   RefreshCw,
@@ -52,6 +54,7 @@ export interface SettingsPanelContentProps {
   githubVault: GitHubVaultSettingsBridge
   onUpdateSettings: (patch: Partial<PortfolioSettings>) => void
   onSaveApiToken: (token: string) => Promise<void>
+  onOpenIntegrations: () => void
   onExportBackup: () => Promise<void>
   onImportBackup: () => Promise<void>
   onRestoreSample: () => void
@@ -122,6 +125,7 @@ export function SettingsPanelContent({
   githubVault,
   onUpdateSettings,
   onSaveApiToken,
+  onOpenIntegrations,
   onExportBackup,
   onImportBackup,
   onRestoreSample,
@@ -371,6 +375,40 @@ export function SettingsPanelContent({
           </div>
         </div>
       )}
+
+      {/* Highlighted Custody Integrations Hub Card (B3, IBKR, Bitcoin) */}
+      <div
+        id="custody-integrations-card"
+        className="rounded-xl border border-emerald-500/35 bg-gradient-to-br from-emerald-500/12 via-sky-500/6 to-amber-500/8 p-4"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex items-center gap-2 text-xs font-bold text-[var(--text-primary)]">
+              <Link2 className="h-4 w-4 shrink-0 text-emerald-500" />
+              <span>Configurar Integrações (Corretoras &amp; Wallets)</span>
+            </div>
+            <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
+              Importe e concilie posições da <strong className="text-[var(--text-primary)]">B3 (.xlsx/.csv)</strong>,{' '}
+              <strong className="text-[var(--text-primary)]">Interactive Brokers (Flex API)</strong> e{' '}
+              <strong className="text-[var(--text-primary)]">Bitcoin (Blockstream Green / zpub)</strong>{' '}
+              com tabela de revisão segura Antes → Depois.
+            </p>
+          </div>
+
+          <button
+            id="btn-open-integrations-hub"
+            type="button"
+            onClick={() => {
+              onAfterActionClose?.()
+              onOpenIntegrations()
+            }}
+            className="flex shrink-0 items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-emerald-500"
+          >
+            <span>Abrir Hub</span>
+            <ArrowRight className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
 
       <div>
         <label className="mb-1.5 block text-xs font-semibold text-[var(--text-primary)]">
@@ -889,6 +927,7 @@ interface SettingsModalProps {
   onClose: () => void
   onUpdateSettings: (patch: Partial<PortfolioSettings>) => void
   onSaveApiToken: (token: string) => Promise<void>
+  onOpenIntegrations: () => void
   onExportBackup: () => Promise<void>
   onImportBackup: () => Promise<void>
   onRestoreSample: () => void
@@ -904,6 +943,7 @@ export function SettingsModal({
   onClose,
   onUpdateSettings,
   onSaveApiToken,
+  onOpenIntegrations,
   onExportBackup,
   onImportBackup,
   onRestoreSample,
@@ -947,6 +987,7 @@ export function SettingsModal({
           githubVault={githubVault}
           onUpdateSettings={onUpdateSettings}
           onSaveApiToken={onSaveApiToken}
+          onOpenIntegrations={onOpenIntegrations}
           onExportBackup={onExportBackup}
           onImportBackup={onImportBackup}
           onRestoreSample={onRestoreSample}

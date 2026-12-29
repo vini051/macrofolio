@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Tag da release Android (ex.: v1.0.3-android). Se vazio, usa v<versão>-android.'
+        description: 'Tag da release Android (ex.: v1.1.0). Se vazio, usa v<versão>-android.'
         required: false
-        default: 'v1.0.3-android'
+        default: 'v1.1.0'
         type: string
 
 jobs:
@@ -31,6 +31,56 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+
+      - name: Resolve release metadata and progressive Android versionCode
+        id: release_meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          conf_path = Path("src-tauri/tauri.conf.json")
+          conf = json.loads(conf_path.read_text(encoding="utf-8"))
+          pkg_version = str(conf.get("version", "1.0.0")).strip()
+
+          raw_input = os.environ.get("INPUT_VERSION", "").strip()
+          tag_name = raw_input if raw_input else f"v{pkg_version}-android"
+
+          # Extract semantic X.Y.Z from tag_name if present, otherwise fallback to tauri.conf.json version
+          match = re.search(r"(\d+)\.(\d+)\.(\d+)", tag_name) or re.search(r"(\d+)\.(\d+)\.(\d+)", pkg_version)
+          if not match:
+              raise SystemExit(f"Não foi possível extrair versão semântica X.Y.Z de '{tag_name}' nem '{pkg_version}'.")
+
+          major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+          version_name = f"{major}.{minor}.{patch}"
+          version_code = major * 10000 + minor * 100 + patch
+
+          if version_code <= 0:
+              raise SystemExit(f"versionCode calculado inválido: {version_code}")
+
+          # Inject versionName & progressive versionCode into tauri.conf.json prior to android init/build
+          conf["version"] = version_name
+          bundle = conf.setdefault("bundle", {})
+          android_cfg = bundle.setdefault("android", {})
+          android_cfg["versionCode"] = version_code
+          conf_path.write_text(json.dumps(conf, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+          gh_out = Path(os.environ["GITHUB_OUTPUT"])
+          with gh_out.open("a", encoding="utf-8") as f:
+              f.write(f"tag_name={tag_name}\n")
+              f.write(f"version_name={version_name}\n")
+              f.write(f"version_code={version_code}\n")
+
+          print(f"Release tag:  {tag_name}")
+          print(f"versionName:  {version_name}")
+          print(f"versionCode:  {version_code}")
+          PY
 
       - name: Configure Android SDK & NDK
         shell: bash
@@ -118,20 +168,27 @@ jobs:
             npx tauri android init --ci --skip-targets-install
           fi
 
-      - name: Ensure Android network permissions in AndroidManifest.xml
+      - name: Inject Android permissions, versionName and progressive versionCode
         shell: bash
+        env:
+          VERSION_NAME: ${{ steps.release_meta.outputs.version_name }}
+          VERSION_CODE: ${{ steps.release_meta.outputs.version_code }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          from pathlib import Path
+          import os
           import re
+          from pathlib import Path
 
+          version_name = os.environ["VERSION_NAME"]
+          version_code = os.environ["VERSION_CODE"]
+
+          # 1) Ensure INTERNET & cleartext traffic permissions in AndroidManifest.xml
           manifest_path = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
           if not manifest_path.exists():
               raise SystemExit(f"AndroidManifest.xml não encontrado em {manifest_path}")
 
           text = manifest_path.read_text(encoding="utf-8")
-
           if "android.permission.INTERNET" not in text:
               text = re.sub(
                   r"(<manifest\b[^>]*>)",
@@ -153,33 +210,54 @@ jobs:
                   text,
                   count=1,
               )
-
           manifest_path.write_text(text, encoding="utf-8")
-          print(text)
+
+          # 2) Enforce deterministic versionName & versionCode in tauri.properties
+          props_path = Path("src-tauri/gen/android/app/tauri.properties")
+          props_lines = []
+          if props_path.exists():
+              for line in props_path.read_text(encoding="utf-8").splitlines():
+                  stripped = line.strip()
+                  if stripped.startswith("tauri.android.versionCode=") or stripped.startswith("tauri.android.versionName="):
+                      continue
+                  props_lines.append(line)
+          props_lines.append(f"tauri.android.versionCode={version_code}")
+          props_lines.append(f"tauri.android.versionName={version_name}")
+          props_path.write_text("\n".join(props_lines).strip() + "\n", encoding="utf-8")
+          print("tauri.properties atualizado:")
+          print(props_path.read_text(encoding="utf-8"))
+
+          # 3) Ensure build.gradle.kts honors versionCode/versionName cleanly
+          gradle_path = Path("src-tauri/gen/android/app/build.gradle.kts")
+          if gradle_path.exists():
+              gradle_text = gradle_path.read_text(encoding="utf-8")
+              if "tauri.android.versionCode" not in gradle_text:
+                  gradle_text = re.sub(
+                      r"\bversionCode\s*=\s*\d+",
+                      f"versionCode = {version_code}",
+                      gradle_text,
+                  )
+                  gradle_text = re.sub(
+                      r'\bversionName\s*=\s*"[^"]*"',
+                      f'versionName = "{version_name}"',
+                      gradle_text,
+                  )
+                  gradle_path.write_text(gradle_text, encoding="utf-8")
           PY
 
       - name: Build Tauri Android APK (aarch64 + armv7)
         run: npx tauri android build --apk --target aarch64 --target armv7 --ci
 
-      - name: Resolve release tag
-        id: release_meta
-        shell: bash
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          set -euo pipefail
-          TAG="$(echo "${INPUT_VERSION:-}" | xargs)"
-          if [ -z "$TAG" ]; then
-            APP_VERSION="$(node -p "require('./src-tauri/tauri.conf.json').version")"
-            TAG="v${APP_VERSION}-android"
-          fi
-          echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
-          echo "Release tag definida: $TAG"
-
-      - name: Align and sign Android APK
+      - name: Align and sign Android APK (Definitive Release Keystore)
         shell: bash
         env:
           RELEASE_TAG: ${{ steps.release_meta.outputs.tag_name }}
+          EXPECTED_VERSION_NAME: ${{ steps.release_meta.outputs.version_name }}
+          EXPECTED_VERSION_CODE: ${{ steps.release_meta.outputs.version_code }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
 
@@ -200,43 +278,99 @@ jobs:
           fi
 
           mkdir -p release-artifacts
-          KEYSTORE_PATH="/tmp/macrofolio-debug.jks"
+          RELEASE_KEYSTORE_PATH="/tmp/release-keystore.jks"
+          DEBUG_KEYSTORE_PATH="/tmp/macrofolio-debug.jks"
           ALIGNED_APK="/tmp/macrofolio-aligned.apk"
           SIGNED_APK="release-artifacts/MacroFolio_${RELEASE_TAG}_universal.apk"
 
-          rm -f "$KEYSTORE_PATH" "$ALIGNED_APK" "$SIGNED_APK"
+          rm -f "$RELEASE_KEYSTORE_PATH" "$DEBUG_KEYSTORE_PATH" "$ALIGNED_APK" "$SIGNED_APK"
 
-          keytool -genkeypair -v \
-            -keystore "$KEYSTORE_PATH" \
-            -storepass android \
-            -keypass android \
-            -alias macrofolio-debug \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -dname "CN=MacroFolio, OU=Mobile, O=MacroFolio, L=Sao Paulo, ST=SP, C=BR"
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "Secret ANDROID_KEYSTORE_BASE64 detectado — assinando com Keystore definitiva de produção."
+
+            if [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ] || [ -z "${ANDROID_KEY_PASSWORD:-}" ]; then
+              echo "ERRO: ANDROID_KEYSTORE_BASE64 foi definido, mas faltam secrets obrigatórios (ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS e/ou ANDROID_KEY_PASSWORD)." >&2
+              exit 1
+            fi
+
+            python3 - <<'PY'
+          import base64
+          import os
+          from pathlib import Path
+
+          raw_b64 = "".join(os.environ["ANDROID_KEYSTORE_BASE64"].split())
+          try:
+              decoded = base64.b64decode(raw_b64, validate=True)
+          except Exception as exc:
+              raise SystemExit(f"ERRO: Falha ao decodificar ANDROID_KEYSTORE_BASE64: {exc}")
+
+          if len(decoded) < 32:
+              raise SystemExit("ERRO: ANDROID_KEYSTORE_BASE64 decodificado parece vazio ou corrompido.")
+
+          ks_path = Path("/tmp/release-keystore.jks")
+          ks_path.write_bytes(decoded)
+          os.chmod(ks_path, 0o600)
+          PY
+
+            KEYSTORE_PATH="$RELEASE_KEYSTORE_PATH"
+            KEY_ALIAS="$ANDROID_KEY_ALIAS"
+            export SIGN_KS_PASS="$ANDROID_KEYSTORE_PASSWORD"
+            export SIGN_KEY_PASS="$ANDROID_KEY_PASSWORD"
+          else
+            echo "AVISO: Secret ANDROID_KEYSTORE_BASE64 não configurado — usando fallback temporário de debug keystore."
+            keytool -genkeypair -v \
+              -keystore "$DEBUG_KEYSTORE_PATH" \
+              -storepass android \
+              -keypass android \
+              -alias macrofolio-debug \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=MacroFolio, OU=Mobile, O=MacroFolio, L=Sao Paulo, ST=SP, C=BR"
+
+            KEYSTORE_PATH="$DEBUG_KEYSTORE_PATH"
+            KEY_ALIAS="macrofolio-debug"
+            export SIGN_KS_PASS="android"
+            export SIGN_KEY_PASS="android"
+          fi
 
           "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$RAW_APK" "$ALIGNED_APK"
 
           "$BUILD_TOOLS_DIR/apksigner" sign \
             --ks "$KEYSTORE_PATH" \
-            --ks-key-alias macrofolio-debug \
-            --ks-pass pass:android \
-            --key-pass pass:android \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:SIGN_KS_PASS \
+            --key-pass env:SIGN_KEY_PASS \
             --v1-signing-enabled true \
             --v2-signing-enabled true \
             --v3-signing-enabled true \
             --out "$SIGNED_APK" \
             "$ALIGNED_APK"
 
-          "$BUILD_TOOLS_DIR/apksigner" verify --verbose "$SIGNED_APK"
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs "$SIGNED_APK"
+
+          if [ -x "$BUILD_TOOLS_DIR/aapt2" ]; then
+            BADGING="$("$BUILD_TOOLS_DIR/aapt2" dump badging "$SIGNED_APK" | grep '^package:' || true)"
+            echo "APK Manifest: $BADGING"
+            if ! echo "$BADGING" | grep -q "versionCode='${EXPECTED_VERSION_CODE}'"; then
+              echo "ERRO: versionCode no APK não corresponde ao esperado (${EXPECTED_VERSION_CODE})." >&2
+              exit 1
+            fi
+          fi
+
           ls -lh "$SIGNED_APK"
+
+      - name: Cleanup temporary keystore and signing artifacts
+        if: always()
+        shell: bash
+        run: |
+          rm -f /tmp/release-keystore.jks /tmp/macrofolio-debug.jks /tmp/macrofolio-aligned.apk
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.release_meta.outputs.tag_name }}
-          name: MacroFolio Android ${{ steps.release_meta.outputs.tag_name }}
+          name: MacroFolio ${{ steps.release_meta.outputs.tag_name }}
           target_commitish: ${{ github.sha }}
           generate_release_notes: true
           fail_on_unmatched_files: true

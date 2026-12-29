@@ -1,4 +1,5 @@
 mod android_keystore;
+mod integrations;
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,7 @@ const PORTFOLIO_TMP_FILE: &str = "portfolio-data.json.tmp";
 const KEYRING_SERVICE: &str = "com.macrofolio.desktop";
 const KEYRING_BRAPI_USER: &str = "brapi_token";
 const KEYRING_GITHUB_USER: &str = "github_vault_token";
+const KEYRING_IBKR_USER: &str = "ibkr_flex_token";
 
 const GITHUB_USER_AGENT: &str = "MacroFolio-App";
 const GITHUB_API_VERSION: &str = "2022-11-28";
@@ -394,6 +396,66 @@ fn delete_github_token() -> Result<(), String> {
 #[tauri::command]
 fn delete_github_token() -> Result<(), String> {
     android_keystore::delete_secret(KEYRING_GITHUB_USER)
+}
+
+/// Salva ou atualiza o Flex Token da Interactive Brokers no Gerenciador de Credenciais nativo do Windows.
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+fn save_ibkr_token(token: String) -> Result<(), String> {
+    save_keyring_secret(KEYRING_IBKR_USER, &token)
+}
+
+/// Salva ou atualiza o Flex Token da Interactive Brokers criptografado no Android Keystore nativo.
+#[cfg(target_os = "android")]
+#[tauri::command]
+fn save_ibkr_token(token: String) -> Result<(), String> {
+    android_keystore::save_secret(KEYRING_IBKR_USER, &token)
+}
+
+/// Recupera o Flex Token da Interactive Brokers do cofre nativo (retorna string vazia se não configurado).
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+fn get_ibkr_token() -> Result<String, String> {
+    get_keyring_secret(KEYRING_IBKR_USER)
+}
+
+/// Recupera o Flex Token da Interactive Brokers descriptografado do Android Keystore nativo.
+#[cfg(target_os = "android")]
+#[tauri::command]
+fn get_ibkr_token() -> Result<String, String> {
+    android_keystore::get_secret(KEYRING_IBKR_USER)
+}
+
+/// Remove o Flex Token da Interactive Brokers do cofre nativo (ignora se já não existir).
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+fn delete_ibkr_token() -> Result<(), String> {
+    delete_keyring_secret(KEYRING_IBKR_USER)
+}
+
+/// Remove o Flex Token da Interactive Brokers do cofre criptografado Android Keystore.
+#[cfg(target_os = "android")]
+#[tauri::command]
+fn delete_ibkr_token() -> Result<(), String> {
+    android_keystore::delete_secret(KEYRING_IBKR_USER)
+}
+
+/// Consulta posições em aberto na Interactive Brokers via Flex Web Service (v3) sem restrições de CORS.
+#[tauri::command]
+async fn ibkr_fetch_flex_positions(
+    token: String,
+    query_id: String,
+) -> Result<integrations::IbkrFlexResult, String> {
+    integrations::fetch_ibkr_flex_positions(get_http_client(), &token, &query_id).await
+}
+
+/// Consulta saldo on-chain de Bitcoin (endereços e chaves públicas estendidas zpub/xpub/ypub/wpkh)
+/// utilizando Blockstream.info com fallback automático para Mempool.space.
+#[tauri::command]
+async fn btc_fetch_onchain_balance(
+    identifiers: Vec<String>,
+) -> Result<integrations::BtcOnChainBalanceResult, String> {
+    integrations::fetch_btc_onchain_balance(get_http_client(), identifiers).await
 }
 
 #[derive(Debug, Serialize)]
@@ -1123,6 +1185,11 @@ pub fn run() {
             save_github_token,
             get_github_token,
             delete_github_token,
+            save_ibkr_token,
+            get_ibkr_token,
+            delete_ibkr_token,
+            ibkr_fetch_flex_positions,
+            btc_fetch_onchain_balance,
             github_get_vault_file,
             github_put_vault_file,
             github_check_repo_access,
