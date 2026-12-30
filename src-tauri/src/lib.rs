@@ -18,14 +18,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_os = "android"))]
 use std::sync::Once;
 #[cfg(not(target_os = "android"))]
-use tauri::{LogicalSize, Monitor, PhysicalSize, WindowEvent};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+#[cfg(not(target_os = "android"))]
+use tauri::{Emitter, LogicalSize, Monitor, PhysicalSize, WindowEvent};
 
 #[cfg(not(target_os = "android"))]
 static WEBVIEW2_ENV_INIT: Once = Once::new();
 #[cfg(not(target_os = "android"))]
 static WEBVIEW2_ARGS: OnceLock<String> = OnceLock::new();
 #[cfg(not(target_os = "android"))]
+static LIFECYCLE_LOG_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(not(target_os = "android"))]
+static LIFECYCLE_LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+#[cfg(not(target_os = "android"))]
 static EXITING: AtomicBool = AtomicBool::new(false);
+#[cfg(not(target_os = "android"))]
+static CLOSE_FLUSH_DONE: AtomicBool = AtomicBool::new(false);
+#[cfg(not(target_os = "android"))]
+static WINDOW_DESTROYED: AtomicBool = AtomicBool::new(false);
 #[cfg(not(target_os = "android"))]
 static FRONTEND_READY: AtomicBool = AtomicBool::new(false);
 #[cfg(not(target_os = "android"))]
@@ -35,6 +45,13 @@ static WATCHDOG_RELOADED: AtomicBool = AtomicBool::new(false);
 
 static FILE_IO_LOCK: Mutex<()> = Mutex::new(());
 static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+#[cfg(not(target_os = "android"))]
+const LIFECYCLE_LOG_FILE: &str = "lifecycle.log";
+#[cfg(not(target_os = "android"))]
+const LIFECYCLE_LOG_MAX_BYTES: u64 = 256 * 1024;
+#[cfg(not(target_os = "android"))]
+const LIFECYCLE_LOG_KEEP_BYTES: usize = 64 * 1024;
 
 const PORTFOLIO_DATA_FILE: &str = "portfolio-data.json";
 const PORTFOLIO_BACKUP_FILE: &str = "portfolio-data.bak.json";
@@ -131,33 +148,166 @@ fn resolve_webview_data_dir(app: &tauri::App) -> Option<PathBuf> {
     }
 }
 
-/// Remove arquivos de lock órfãos deixados por processos `msedgewebview2.exe` encerrados abruptamente,
-/// antes de instanciar o WebView2 (executado somente após a validação do `single-instance`).
+/// Resolve o caminho do log rotativo de lifecycle (`lifecycle.log`) fora da subpasta interna do Chromium:
+/// - `dev` (`debug_assertions`): `%LOCALAPPDATA%\MacroFolio-Dev\lifecycle.log`
+/// - `release`: `<app_local_data_dir>\lifecycle.log`
 #[cfg(not(target_os = "android"))]
-fn purge_stale_webview_locks(data_dir: &Path) {
-    const LOCK_FILES: &[&str] = &[
-        "lockfile",
-        "SingletonLock",
-        "SingletonCookie",
-        "SingletonSocket",
+fn resolve_lifecycle_log_path(app: &tauri::App, data_dir: Option<&Path>) -> Option<PathBuf> {
+    if cfg!(debug_assertions) {
+        data_dir
+            .and_then(|dir| dir.parent().map(|parent| parent.join(LIFECYCLE_LOG_FILE)))
+            .or_else(|| {
+                app.path()
+                    .local_data_dir()
+                    .ok()
+                    .map(|dir| dir.join("MacroFolio-Dev").join(LIFECYCLE_LOG_FILE))
+            })
+    } else {
+        data_dir
+            .map(|dir| dir.join(LIFECYCLE_LOG_FILE))
+            .or_else(|| {
+                app.path()
+                    .app_local_data_dir()
+                    .ok()
+                    .map(|dir| dir.join(LIFECYCLE_LOG_FILE))
+            })
+    }
+}
+
+/// Registra uma linha no log rotativo `lifecycle.log` de forma thread-safe e infalível.
+/// Formato: `[<unix_millis>][pid=<pid>] <event> <details>\n`
+#[cfg(not(target_os = "android"))]
+fn log_lifecycle(event: &str, details: &str) {
+    let Some(path) = LIFECYCLE_LOG_PATH.get() else {
+        return;
+    };
+
+    let _guard = LIFECYCLE_LOG_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.len() > LIFECYCLE_LOG_MAX_BYTES {
+            match fs::read(path) {
+                Ok(bytes) => {
+                    let start = bytes.len().saturating_sub(LIFECYCLE_LOG_KEEP_BYTES);
+                    let tail = &bytes[start..];
+                    let aligned_tail = tail
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map(|idx| &tail[idx + 1..])
+                        .unwrap_or(tail);
+                    let _ = fs::write(path, aligned_tail);
+                }
+                Err(_) => {
+                    let _ = fs::write(path, b"");
+                }
+            }
+        }
+    }
+
+    let unix_millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let sanitized_details = details.replace(['\r', '\n'], " ");
+    let line = format!("[{unix_millis}][pid={pid}] {event} {sanitized_details}\n");
+
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+/// Testa acesso exclusivo ao `lockfile` do WebView2 no Windows para detectar se um processo
+/// `msedgewebview2.exe` da instância anterior ainda está encerrando.
+#[cfg(all(not(target_os = "android"), target_os = "windows"))]
+fn is_webview_lockfile_locked(path: &Path) -> bool {
+    use std::io::ErrorKind;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    if !path.exists() {
+        return false;
+    }
+
+    match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(path)
+    {
+        Ok(_file) => false,
+        Err(err) => {
+            matches!(err.raw_os_error(), Some(32) | Some(33))
+                || err.kind() == ErrorKind::PermissionDenied
+        }
+    }
+}
+
+/// Aguarda passivamente a liberação do `lockfile` do WebView2 no Windows antes de instanciar a janela,
+/// sem nunca excluir manualmente arquivos internos de lock do Chromium.
+#[cfg(all(not(target_os = "android"), target_os = "windows"))]
+fn wait_for_webview_unlock(data_dir: &Path, max_wait: Duration) {
+    let candidates = [
+        data_dir.join("lockfile"),
+        data_dir.join("EBWebView").join("lockfile"),
     ];
 
-    let candidate_dirs = [
-        data_dir.to_path_buf(),
-        data_dir.join("Default"),
-        data_dir.join("EBWebView"),
-        data_dir.join("EBWebView").join("Default"),
-    ];
+    let start = Instant::now();
+    let mut wait_logged = false;
 
-    for dir in candidate_dirs {
-        for name in LOCK_FILES {
-            let path = dir.join(name);
-            if path.exists() {
-                let _ = fs::remove_file(path);
+    loop {
+        let locked_path = candidates
+            .iter()
+            .find(|candidate| is_webview_lockfile_locked(candidate));
+
+        match locked_path {
+            None => {
+                if wait_logged {
+                    log_lifecycle(
+                        "lockfile_released",
+                        &format!("elapsed_ms={}", start.elapsed().as_millis()),
+                    );
+                }
+                return;
+            }
+            Some(path) => {
+                if !wait_logged {
+                    wait_logged = true;
+                    log_lifecycle(
+                        "lockfile_wait_start",
+                        &format!(
+                            "path={} max_wait_ms={}",
+                            path.display(),
+                            max_wait.as_millis()
+                        ),
+                    );
+                }
+
+                if start.elapsed() >= max_wait {
+                    log_lifecycle(
+                        "lockfile_timeout",
+                        &format!(
+                            "path={} elapsed_ms={}",
+                            path.display(),
+                            start.elapsed().as_millis()
+                        ),
+                    );
+                    return;
+                }
+
+                std::thread::sleep(Duration::from_millis(100));
             }
         }
     }
 }
+
+#[cfg(all(not(target_os = "android"), not(target_os = "windows")))]
+fn wait_for_webview_unlock(_data_dir: &Path, _max_wait: Duration) {}
 
 /// Lê e valida que o arquivo existe, não está vazio e contém JSON estruturalmente válido.
 fn read_valid_json_file(path: &Path) -> Option<String> {
@@ -192,33 +342,42 @@ fn write_atomic_file(target: &Path, tmp: &Path, payload: &str) -> Result<(), Str
     Ok(())
 }
 
-/// Exibe e foca a janela principal no Desktop assim que o frontend concluir o primeiro frame pintado,
-/// eliminando qualquer flash preto (`#000000`) durante a subida do WebView2.
+/// Exibe e foca a janela principal no Desktop assim que o frontend concluir o mount efetivo de `App.tsx`,
+/// desarmando os startup guards e eliminando qualquer flash preto (`#000000`) durante a subida do WebView2.
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
 fn show_main_window(window: tauri::WebviewWindow) {
     FRONTEND_READY.store(true, Ordering::SeqCst);
     WINDOW_SHOWN.store(true, Ordering::SeqCst);
-    ensure_safe_window_bounds(&window, true);
+    log_lifecycle("show_main_window", "source=frontend");
+
+    let app_handle = window.app_handle().clone();
+    let main_handle = app_handle.clone();
+    let _ = app_handle.run_on_main_thread(move || {
+        if EXITING.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(main_window) = main_handle.get_webview_window("main") {
+            ensure_safe_window_bounds(&main_window, true);
+        }
+    });
 }
 
 #[cfg(target_os = "android")]
 #[tauri::command]
 fn show_main_window() {}
 
-/// Sinaliza ao backend Rust que o React montou com sucesso, desarmando o watchdog de boot.
+/// Confirma ao backend Desktop que o frontend concluiu o flush pendente antes da destruição da janela.
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
-fn frontend_ready(window: tauri::WebviewWindow) {
-    FRONTEND_READY.store(true, Ordering::SeqCst);
-    if !WINDOW_SHOWN.swap(true, Ordering::SeqCst) {
-        ensure_safe_window_bounds(&window, true);
-    }
+fn confirm_close_ready() {
+    CLOSE_FLUSH_DONE.store(true, Ordering::SeqCst);
+    log_lifecycle("close_flush_ack", "source=frontend");
 }
 
 #[cfg(target_os = "android")]
 #[tauri::command]
-fn frontend_ready() {}
+fn confirm_close_ready() {}
 
 fn get_http_client() -> &'static reqwest::Client {
     HTTP_CLIENT.get_or_init(|| {
@@ -317,8 +476,10 @@ fn delete_keyring_secret(user: &str) -> Result<(), String> {
 /// Se o token estiver vazio (ou só espaços), remove a credencial do cofre.
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
-fn save_api_token(token: String) -> Result<(), String> {
-    save_keyring_secret(KEYRING_BRAPI_USER, &token)
+async fn save_api_token(token: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || save_keyring_secret(KEYRING_BRAPI_USER, &token))
+        .await
+        .map_err(|e| format!("Falha interna ao salvar token no cofre: {e}"))?
 }
 
 /// Salva ou atualiza o token da API brapi.dev criptografado no Android Keystore nativo.
@@ -331,8 +492,10 @@ fn save_api_token(token: String) -> Result<(), String> {
 /// Recupera o token da API brapi.dev do cofre nativo (retorna string vazia se não configurado).
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
-fn get_api_token() -> Result<String, String> {
-    get_keyring_secret(KEYRING_BRAPI_USER)
+async fn get_api_token() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| get_keyring_secret(KEYRING_BRAPI_USER))
+        .await
+        .map_err(|e| format!("Falha interna ao ler token do cofre: {e}"))?
 }
 
 /// Recupera o token da API brapi.dev descriptografado do Android Keystore nativo.
@@ -345,8 +508,10 @@ fn get_api_token() -> Result<String, String> {
 /// Remove a credencial da API brapi.dev do cofre nativo (ignora se já não existir).
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
-fn delete_api_token() -> Result<(), String> {
-    delete_keyring_secret(KEYRING_BRAPI_USER)
+async fn delete_api_token() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| delete_keyring_secret(KEYRING_BRAPI_USER))
+        .await
+        .map_err(|e| format!("Falha interna ao remover token do cofre: {e}"))?
 }
 
 /// Remove o token da API brapi.dev do cofre criptografado Android Keystore.
@@ -359,8 +524,10 @@ fn delete_api_token() -> Result<(), String> {
 /// Salva ou atualiza o Personal Access Token (PAT) do GitHub Vault no Gerenciador de Credenciais nativo.
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
-fn save_github_token(token: String) -> Result<(), String> {
-    save_keyring_secret(KEYRING_GITHUB_USER, &token)
+async fn save_github_token(token: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || save_keyring_secret(KEYRING_GITHUB_USER, &token))
+        .await
+        .map_err(|e| format!("Falha interna ao salvar token GitHub no cofre: {e}"))?
 }
 
 /// Salva ou atualiza o Personal Access Token (PAT) do GitHub Vault criptografado no Android Keystore nativo.
@@ -373,8 +540,10 @@ fn save_github_token(token: String) -> Result<(), String> {
 /// Recupera o Personal Access Token do GitHub Vault do cofre nativo (retorna string vazia se não configurado).
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
-fn get_github_token() -> Result<String, String> {
-    get_keyring_secret(KEYRING_GITHUB_USER)
+async fn get_github_token() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| get_keyring_secret(KEYRING_GITHUB_USER))
+        .await
+        .map_err(|e| format!("Falha interna ao ler token GitHub do cofre: {e}"))?
 }
 
 /// Recupera o Personal Access Token do GitHub Vault descriptografado do Android Keystore nativo.
@@ -387,8 +556,10 @@ fn get_github_token() -> Result<String, String> {
 /// Remove o Personal Access Token do GitHub Vault do cofre nativo (ignora se já não existir).
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
-fn delete_github_token() -> Result<(), String> {
-    delete_keyring_secret(KEYRING_GITHUB_USER)
+async fn delete_github_token() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| delete_keyring_secret(KEYRING_GITHUB_USER))
+        .await
+        .map_err(|e| format!("Falha interna ao remover token GitHub do cofre: {e}"))?
 }
 
 /// Remove o Personal Access Token do GitHub Vault do cofre criptografado Android Keystore.
@@ -401,8 +572,10 @@ fn delete_github_token() -> Result<(), String> {
 /// Salva ou atualiza o Flex Token da Interactive Brokers no Gerenciador de Credenciais nativo do Windows.
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
-fn save_ibkr_token(token: String) -> Result<(), String> {
-    save_keyring_secret(KEYRING_IBKR_USER, &token)
+async fn save_ibkr_token(token: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || save_keyring_secret(KEYRING_IBKR_USER, &token))
+        .await
+        .map_err(|e| format!("Falha interna ao salvar token IBKR no cofre: {e}"))?
 }
 
 /// Salva ou atualiza o Flex Token da Interactive Brokers criptografado no Android Keystore nativo.
@@ -415,8 +588,10 @@ fn save_ibkr_token(token: String) -> Result<(), String> {
 /// Recupera o Flex Token da Interactive Brokers do cofre nativo (retorna string vazia se não configurado).
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
-fn get_ibkr_token() -> Result<String, String> {
-    get_keyring_secret(KEYRING_IBKR_USER)
+async fn get_ibkr_token() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| get_keyring_secret(KEYRING_IBKR_USER))
+        .await
+        .map_err(|e| format!("Falha interna ao ler token IBKR do cofre: {e}"))?
 }
 
 /// Recupera o Flex Token da Interactive Brokers descriptografado do Android Keystore nativo.
@@ -429,8 +604,10 @@ fn get_ibkr_token() -> Result<String, String> {
 /// Remove o Flex Token da Interactive Brokers do cofre nativo (ignora se já não existir).
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
-fn delete_ibkr_token() -> Result<(), String> {
-    delete_keyring_secret(KEYRING_IBKR_USER)
+async fn delete_ibkr_token() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| delete_keyring_secret(KEYRING_IBKR_USER))
+        .await
+        .map_err(|e| format!("Falha interna ao remover token IBKR do cofre: {e}"))?
 }
 
 /// Remove o Flex Token da Interactive Brokers do cofre criptografado Android Keystore.
@@ -893,87 +1070,99 @@ async fn github_check_repo_access(
 /// Carrega o estado da carteira do disco (`app_data_dir()/portfolio-data.json`),
 /// com recuperação automática a partir de `portfolio-data.bak.json` caso o principal esteja corrompido.
 #[tauri::command]
-fn load_portfolio_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
-    let _guard = FILE_IO_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+async fn load_portfolio_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = FILE_IO_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("Não foi possível resolver app_data_dir: {e}"))?;
+        let dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| format!("Não foi possível resolver app_data_dir: {e}"))?;
 
-    let main_path = dir.join(PORTFOLIO_DATA_FILE);
-    let bak_path = dir.join(PORTFOLIO_BACKUP_FILE);
+        let main_path = dir.join(PORTFOLIO_DATA_FILE);
+        let bak_path = dir.join(PORTFOLIO_BACKUP_FILE);
 
-    if let Some(content) = read_valid_json_file(&main_path) {
-        return Ok(Some(content));
-    }
+        if let Some(content) = read_valid_json_file(&main_path) {
+            return Ok(Some(content));
+        }
 
-    if let Some(bak_content) = read_valid_json_file(&bak_path) {
-        let tmp_path = dir.join(PORTFOLIO_TMP_FILE);
-        let _ = write_atomic_file(&main_path, &tmp_path, &bak_content);
-        return Ok(Some(bak_content));
-    }
+        if let Some(bak_content) = read_valid_json_file(&bak_path) {
+            let tmp_path = dir.join(PORTFOLIO_TMP_FILE);
+            let _ = write_atomic_file(&main_path, &tmp_path, &bak_content);
+            return Ok(Some(bak_content));
+        }
 
-    Ok(None)
+        Ok(None)
+    })
+    .await
+    .map_err(|e| format!("Falha interna ao carregar carteira do disco: {e}"))?
 }
 
 /// Salva o estado da carteira em `app_data_dir()/portfolio-data.json`,
 /// preservando a versão anterior válida em `portfolio-data.bak.json` antes de sobrescrever.
 #[tauri::command]
-fn save_portfolio_file(app: tauri::AppHandle, payload: String) -> Result<(), String> {
-    serde_json::from_str::<serde_json::Value>(&payload)
-        .map_err(|e| format!("Payload JSON inválido para persistência em disco: {e}"))?;
+async fn save_portfolio_file(app: tauri::AppHandle, payload: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        serde_json::from_str::<serde_json::Value>(&payload)
+            .map_err(|e| format!("Payload JSON inválido para persistência em disco: {e}"))?;
 
-    let _guard = FILE_IO_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = FILE_IO_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("Não foi possível resolver app_data_dir: {e}"))?;
+        let dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| format!("Não foi possível resolver app_data_dir: {e}"))?;
 
-    fs::create_dir_all(&dir)
-        .map_err(|e| format!("Falha ao criar diretório de dados do aplicativo: {e}"))?;
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("Falha ao criar diretório de dados do aplicativo: {e}"))?;
 
-    let main_path = dir.join(PORTFOLIO_DATA_FILE);
-    let bak_path = dir.join(PORTFOLIO_BACKUP_FILE);
-    let tmp_path = dir.join(PORTFOLIO_TMP_FILE);
+        let main_path = dir.join(PORTFOLIO_DATA_FILE);
+        let bak_path = dir.join(PORTFOLIO_BACKUP_FILE);
+        let tmp_path = dir.join(PORTFOLIO_TMP_FILE);
 
-    // Antes de sobrescrever, copia o arquivo principal válido para .bak.json
-    if main_path.exists() && read_valid_json_file(&main_path).is_some() {
-        let _ = fs::copy(&main_path, &bak_path);
-    }
+        // Antes de sobrescrever, copia o arquivo principal válido para .bak.json
+        if main_path.exists() && read_valid_json_file(&main_path).is_some() {
+            let _ = fs::copy(&main_path, &bak_path);
+        }
 
-    write_atomic_file(&main_path, &tmp_path, &payload)
+        write_atomic_file(&main_path, &tmp_path, &payload)
+    })
+    .await
+    .map_err(|e| format!("Falha interna ao gravar carteira em disco: {e}"))?
 }
 
 /// Remove os arquivos locais de persistência (usado pelo fluxo de recuperação do ErrorBoundary/Watchdog).
 #[tauri::command]
-fn clear_portfolio_files(app: tauri::AppHandle) -> Result<(), String> {
-    let _guard = FILE_IO_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+async fn clear_portfolio_files(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = FILE_IO_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("Não foi possível resolver app_data_dir: {e}"))?;
+        let dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| format!("Não foi possível resolver app_data_dir: {e}"))?;
 
-    for name in [
-        PORTFOLIO_DATA_FILE,
-        PORTFOLIO_BACKUP_FILE,
-        PORTFOLIO_TMP_FILE,
-    ] {
-        let path = dir.join(name);
-        if path.exists() {
-            let _ = fs::remove_file(path);
+        for name in [
+            PORTFOLIO_DATA_FILE,
+            PORTFOLIO_BACKUP_FILE,
+            PORTFOLIO_TMP_FILE,
+        ] {
+            let path = dir.join(name);
+            if path.exists() {
+                let _ = fs::remove_file(path);
+            }
         }
-    }
 
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Falha interna ao limpar arquivos locais da carteira: {e}"))?
 }
 
 /// Verifica se a janela possui ao menos uma região interativa dentro dos limites de um monitor.
@@ -1099,55 +1288,124 @@ fn build_main_window(
     builder.build()
 }
 
-/// Task de segurança de exibição (800ms) + watchdog de boot (3.5s) no Desktop:
-/// - Após 800ms: garante que a janela seja exibida e focada mesmo que o frontend atrase o `show_main_window`.
-/// - Após 3.5s: se `frontend_ready` ainda não foi recebido, força um reload automático único do WebView.
+/// Task de segurança de exibição (2.5s) + watchdog de boot (4.5s) no Desktop, sempre na main thread:
+/// - Após 2.5s: garante que a janela seja exibida e focada mesmo que o frontend atrase `show_main_window`.
+/// - Após 4.5s: se `show_main_window` ainda não foi recebido, força um reload automático único do WebView.
 #[cfg(not(target_os = "android"))]
 fn spawn_startup_guards(app_handle: tauri::AppHandle) {
     let show_handle = app_handle.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        tokio::time::sleep(Duration::from_millis(2500)).await;
         if EXITING.load(Ordering::SeqCst) || WINDOW_SHOWN.swap(true, Ordering::SeqCst) {
             return;
         }
-        if let Some(main_window) = show_handle.get_webview_window("main") {
-            ensure_safe_window_bounds(&main_window, true);
-        }
+        log_lifecycle("startup_guard_reveal_2500ms", "trigger=timeout");
+        let main_handle = show_handle.clone();
+        let _ = show_handle.run_on_main_thread(move || {
+            if EXITING.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Some(main_window) = main_handle.get_webview_window("main") {
+                ensure_safe_window_bounds(&main_window, true);
+            }
+        });
     });
 
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(3500)).await;
+        tokio::time::sleep(Duration::from_millis(4500)).await;
         if EXITING.load(Ordering::SeqCst) || FRONTEND_READY.load(Ordering::SeqCst) {
             return;
         }
         if WATCHDOG_RELOADED.swap(true, Ordering::SeqCst) {
             return;
         }
-        if let Some(main_window) = app_handle.get_webview_window("main") {
-            ensure_safe_window_bounds(&main_window, true);
-            let _ = main_window.eval("window.location.reload()");
-        }
+        log_lifecycle("startup_guard_reload_4500ms", "trigger=timeout");
+        let main_handle = app_handle.clone();
+        let _ = app_handle.run_on_main_thread(move || {
+            if EXITING.load(Ordering::SeqCst) || FRONTEND_READY.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Some(main_window) = main_handle.get_webview_window("main") {
+                ensure_safe_window_bounds(&main_window, true);
+                let _ = main_window.eval("window.location.reload()");
+            }
+        });
     });
 }
 
-/// Encerramento limpo e atômico no Windows: oculta imediatamente a janela principal,
-/// aguarda 50ms para flush pendente e solicita `app.exit(0)` para teardown limpo do WebView2
-/// (liberando o lock de `EBWebView` sem deixar processos zumbis `msedgewebview2.exe`).
+/// Teardown determinístico no Windows (`CloseRequested` -> `macrofolio://before-close` -> flush ->
+/// `window.destroy()` na main thread -> `WindowEvent::Destroyed` -> `app.exit(0)`),
+/// evitando disparo prematuro de `visibilitychange` e processos zumbis `msedgewebview2.exe`.
 #[cfg(not(target_os = "android"))]
 fn trigger_clean_exit(window: &tauri::Window) {
     if EXITING.swap(true, Ordering::SeqCst) {
         return;
     }
 
-    let _ = window.hide();
+    log_lifecycle("close_requested", "label=main");
+    let _ = window.emit("macrofolio://before-close", ());
     let app_handle = window.app_handle().clone();
 
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(50));
-        app_handle.exit(0);
+        let flush_start = Instant::now();
+        let flush_timeout = Duration::from_millis(350);
+        let mut flushed = false;
 
-        // Failsafe de último recurso caso o COM/WebView2 trave no teardown por >1.5s
-        std::thread::sleep(Duration::from_millis(1500));
+        while flush_start.elapsed() < flush_timeout {
+            if CLOSE_FLUSH_DONE.load(Ordering::SeqCst) {
+                flushed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        if !flushed && !CLOSE_FLUSH_DONE.load(Ordering::SeqCst) {
+            log_lifecycle(
+                "close_flush_timeout",
+                &format!("elapsed_ms={}", flush_start.elapsed().as_millis()),
+            );
+        }
+
+        let main_app = app_handle.clone();
+        if app_handle
+            .run_on_main_thread(move || {
+                if let Some(main_window) = main_app.get_webview_window("main") {
+                    log_lifecycle("window_destroy_call", "label=main");
+                    let _ = main_window.hide();
+                    let _ = main_window.destroy();
+                } else {
+                    main_app.exit(0);
+                }
+            })
+            .is_err()
+        {
+            app_handle.exit(0);
+        }
+
+        // Failsafe extremo caso o COM/WebView2 trave no teardown: aguarda até 4000ms
+        // (ou 1500ms adicionais após `WindowEvent::Destroyed`) antes de encerrar o processo.
+        let failsafe_start = Instant::now();
+        let max_failsafe = Duration::from_millis(4000);
+        let mut destroyed_at: Option<Instant> = None;
+
+        while failsafe_start.elapsed() < max_failsafe {
+            if WINDOW_DESTROYED.load(Ordering::SeqCst) {
+                let since_destroyed = *destroyed_at.get_or_insert_with(Instant::now);
+                if since_destroyed.elapsed() >= Duration::from_millis(1500) {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        log_lifecycle(
+            "failsafe_force_exit",
+            &format!(
+                "window_destroyed={} elapsed_ms={}",
+                WINDOW_DESTROYED.load(Ordering::SeqCst),
+                failsafe_start.elapsed().as_millis()
+            ),
+        );
         std::process::exit(0);
     });
 }
@@ -1163,12 +1421,20 @@ pub fn run() {
     #[cfg(not(target_os = "android"))]
     if !cfg!(debug_assertions) {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if EXITING.load(Ordering::SeqCst) {
+            let is_exiting = EXITING.load(Ordering::SeqCst);
+            log_lifecycle("single_instance_event", &format!("exiting={is_exiting}"));
+            if is_exiting {
                 return;
             }
-            if let Some(main_window) = app.get_webview_window("main") {
-                ensure_safe_window_bounds(&main_window, true);
-            }
+            let app_handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if EXITING.load(Ordering::SeqCst) {
+                    return;
+                }
+                if let Some(main_window) = app_handle.get_webview_window("main") {
+                    ensure_safe_window_bounds(&main_window, true);
+                }
+            });
         }));
     }
 
@@ -1177,7 +1443,7 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .invoke_handler(tauri::generate_handler![
             show_main_window,
-            frontend_ready,
+            confirm_close_ready,
             fetch_url_text,
             save_api_token,
             get_api_token,
@@ -1201,26 +1467,51 @@ pub fn run() {
             #[cfg(not(target_os = "android"))]
             {
                 let data_dir = resolve_webview_data_dir(app);
+                if let Some(log_path) = resolve_lifecycle_log_path(app, data_dir.as_deref()) {
+                    let _ = LIFECYCLE_LOG_PATH.set(log_path);
+                }
+                log_lifecycle(
+                    "startup_begin",
+                    &format!(
+                        "mode={} data_dir={}",
+                        if cfg!(debug_assertions) {
+                            "dev"
+                        } else {
+                            "release"
+                        },
+                        data_dir
+                            .as_deref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "default".to_string())
+                    ),
+                );
+
                 if let Some(ref dir) = data_dir {
                     let _ = fs::create_dir_all(dir);
-                    purge_stale_webview_locks(dir);
+                    wait_for_webview_unlock(dir, Duration::from_millis(5000));
                 }
 
                 let main_window = match build_main_window(app, data_dir.as_deref()) {
-                    Ok(win) => win,
+                    Ok(win) => {
+                        log_lifecycle("window_build_ok", "attempt=1");
+                        win
+                    }
                     Err(first_err) => {
                         eprintln!(
-                            "[MacroFolio] Primeira tentativa de criar WebView2 falhou ({first_err}); tentando limpeza e retry..."
+                            "[MacroFolio] Primeira tentativa de criar WebView2 falhou ({first_err}); aguardando lock e tentando novamente..."
                         );
-                        std::thread::sleep(Duration::from_millis(250));
+                        log_lifecycle("window_build_retry", &format!("error={first_err}"));
+                        std::thread::sleep(Duration::from_millis(500));
                         if let Some(ref dir) = data_dir {
-                            purge_stale_webview_locks(dir);
+                            wait_for_webview_unlock(dir, Duration::from_millis(2000));
                         }
-                        build_main_window(app, data_dir.as_deref())?
+                        let win = build_main_window(app, data_dir.as_deref())?;
+                        log_lifecycle("window_build_ok", "attempt=2");
+                        win
                     }
                 };
 
-                // Valida limites de tela mantendo a janela oculta até `show_main_window` ou safety-net de 800ms
+                // Valida limites de tela mantendo a janela oculta até `show_main_window` ou safety-net de 2.5s
                 ensure_safe_window_bounds(&main_window, false);
                 spawn_startup_guards(app.handle().clone());
             }
@@ -1248,9 +1539,10 @@ pub fn run() {
                     trigger_clean_exit(window);
                 }
                 WindowEvent::Destroyed => {
-                    if !EXITING.swap(true, Ordering::SeqCst) {
-                        window.app_handle().exit(0);
-                    }
+                    WINDOW_DESTROYED.store(true, Ordering::SeqCst);
+                    EXITING.store(true, Ordering::SeqCst);
+                    log_lifecycle("window_destroyed", "label=main");
+                    window.app_handle().exit(0);
                 }
                 _ => {}
             }

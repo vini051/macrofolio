@@ -244,6 +244,7 @@ export function App() {
   const saveTimerRef = useRef<number | null>(null)
   const hasPendingSaveRef = useRef<boolean>(false)
   const skipNextAutoSaveRef = useRef<boolean>(true)
+  const isClosingRef = useRef<boolean>(false)
 
   useEffect(() => {
     latestStateRef.current = state
@@ -381,7 +382,7 @@ export function App() {
 
   const runAutoPushBackground = useCallback(async () => {
     clearAutoPushTimer()
-    if (syncInFlightRef.current) return
+    if (isClosingRef.current || syncInFlightRef.current) return
 
     const currentMeta = syncMetaRef.current
     const token = githubTokenRef.current
@@ -434,6 +435,7 @@ export function App() {
 
   const scheduleAutoPush = useCallback(() => {
     clearAutoPushTimer()
+    if (isClosingRef.current) return
     const currentMeta = syncMetaRef.current
     const token = githubTokenRef.current
     if (
@@ -463,7 +465,7 @@ export function App() {
     )
   }, [clearAutoPushTimer, showToast])
 
-  // Desarma o watchdog HTML (4s), exibe a janela principal (se ainda oculta) e notifica o watchdog Rust (3.5s)
+  // Desarma o watchdog HTML (4s) e revela a janela principal UMA única vez após mount efetivo de App.tsx
   useEffect(() => {
     const win = window as unknown as {
       __APP_MOUNTED__?: boolean
@@ -472,14 +474,72 @@ export function App() {
     win.__APP_MOUNTED__ = true
     win.__DISARM_BOOT_WATCHDOG__?.()
 
-    if (isTauriRuntime()) {
+    if (!isTauriRuntime()) return
+
+    const rafId = window.requestAnimationFrame(() => {
       void import('@tauri-apps/api/core')
         .then(({ invoke }) => invoke('show_main_window'))
         .catch(() => {
-          // Ignore if command is unavailable in non-Tauri environments
+          // O safety-net de 2.5s em Rust garante exibição mesmo em erro transitório
         })
+    })
+
+    return () => {
+      window.cancelAnimationFrame(rafId)
     }
   }, [])
+
+  // Fluxo limpo de encerramento no Desktop (`macrofolio://before-close`):
+  // bloqueia novas escritas/rede, conclui flush pendente sem IndexedDB e confirma ao backend Rust.
+  useEffect(() => {
+    if (!isTauriRuntime()) return
+
+    let active = true
+    let unlistenFn: (() => void) | null = null
+
+    void import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        listen('macrofolio://before-close', async () => {
+          isClosingRef.current = true
+          clearAutoPushTimer()
+
+          try {
+            if (hasPendingSaveRef.current || saveTimerRef.current !== null) {
+              if (saveTimerRef.current !== null) {
+                window.clearTimeout(saveTimerRef.current)
+                saveTimerRef.current = null
+              }
+              hasPendingSaveRef.current = false
+              await savePortfolioState(latestStateRef.current, { skipIndexedDB: true })
+            }
+          } catch {
+            // Nunca bloqueia o encerramento limpo da janela caso o flush em disco falhe
+          } finally {
+            try {
+              const { invoke } = await import('@tauri-apps/api/core')
+              await invoke('confirm_close_ready')
+            } catch {
+              // O timeout de 350ms em Rust garante prosseguimento mesmo se IPC falhar
+            }
+          }
+        }),
+      )
+      .then((unlisten) => {
+        if (!active) {
+          unlisten()
+        } else {
+          unlistenFn = unlisten
+        }
+      })
+      .catch(() => {
+        // Ignore se event API não estiver disponível fora do runtime Tauri
+      })
+
+    return () => {
+      active = false
+      unlistenFn?.()
+    }
+  }, [clearAutoPushTimer])
 
   // Hidratação local imediata + Startup Check não bloqueante do GitHub Vault em background
   useEffect(() => {
@@ -621,6 +681,7 @@ export function App() {
   // sem jamais bloquear ou atrasar o evento CloseRequested no Windows.
   useEffect(() => {
     const handleVisibilityHiddenPush = () => {
+      if (isClosingRef.current) return
       if (document.visibilityState === 'hidden') {
         void runAutoPushBackground()
       }
@@ -1246,7 +1307,7 @@ export function App() {
 
   // Persistência automática com debounce de 1 segundo (arquivo físico + IndexedDB + localStorage)
   useEffect(() => {
-    if (!hydrated) return
+    if (!hydrated || isClosingRef.current) return
     if (skipNextAutoSaveRef.current) {
       skipNextAutoSaveRef.current = false
       return
@@ -1259,6 +1320,7 @@ export function App() {
 
     saveTimerRef.current = window.setTimeout(() => {
       saveTimerRef.current = null
+      if (isClosingRef.current) return
       hasPendingSaveRef.current = false
       void savePortfolioState(latestStateRef.current).catch(() => {
         // Never propagate unhandled storage rejections to the UI thread
