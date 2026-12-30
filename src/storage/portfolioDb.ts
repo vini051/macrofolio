@@ -448,6 +448,7 @@ export async function readIndexedDBKey<T = unknown>(key: string): Promise<T | nu
         const req = store.get(key)
         req.onsuccess = () => finish(() => resolve((req.result as T | undefined) ?? null))
         req.onerror = () => finish(() => reject(req.error ?? new Error('Erro de leitura no IndexedDB')))
+        tx.onerror = () => finish(() => reject(tx.error ?? new Error('Erro na transação de leitura do IndexedDB')))
         tx.onabort = () => finish(() => reject(tx.error ?? new Error('Transação abortada no IndexedDB')))
       } catch (err) {
         finish(() => reject(err))
@@ -485,8 +486,9 @@ export async function writeIndexedDBKey(key: string, value: unknown): Promise<vo
         const tx = db.transaction(STORE_NAME, 'readwrite')
         const store = tx.objectStore(STORE_NAME)
         const req = store.put(value, key)
-        req.onsuccess = () => finish(() => resolve())
         req.onerror = () => finish(() => reject(req.error ?? new Error('Erro de gravação no IndexedDB')))
+        tx.oncomplete = () => finish(() => resolve())
+        tx.onerror = () => finish(() => reject(tx.error ?? new Error('Erro na transação de gravação do IndexedDB')))
         tx.onabort = () => finish(() => reject(tx.error ?? new Error('Transação abortada no IndexedDB')))
       } catch (err) {
         finish(() => reject(err))

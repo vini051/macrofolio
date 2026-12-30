@@ -278,4 +278,100 @@ describe('portfolioDb hydration, sanitization & credential isolation', () => {
       })
     }
   })
+
+  it('resolves writeIndexedDBKey exclusively on tx.oncomplete before closing db and rejects on tx.onerror', async () => {
+    const originalIndexedDB = globalThis.indexedDB
+    const events: string[] = []
+    let triggerComplete: (() => void) | null = null
+    let triggerTxError: (() => void) | null = null
+    let mode: 'complete' | 'error' = 'complete'
+
+    const fakeIndexedDB = {
+      open: () => {
+        const openReq: Record<string, unknown> = {
+          result: {
+            objectStoreNames: { contains: () => true },
+            createObjectStore: () => ({}),
+            transaction: () => {
+              const tx: Record<string, unknown> = {
+                error: new Error('IDB transaction failed'),
+                objectStore: () => ({
+                  put: () => {
+                    const putReq: Record<string, unknown> = {}
+                    queueMicrotask(() => {
+                      events.push('req.onsuccess')
+                      ;(putReq.onsuccess as (() => void) | undefined)?.()
+                      if (mode === 'complete') {
+                        triggerComplete = () => {
+                          events.push('tx.oncomplete')
+                          ;(tx.oncomplete as (() => void) | undefined)?.()
+                        }
+                      } else {
+                        triggerTxError = () => {
+                          events.push('tx.onerror')
+                          ;(tx.onerror as (() => void) | undefined)?.()
+                        }
+                      }
+                    })
+                    return putReq
+                  },
+                }),
+              }
+              return tx
+            },
+            close: () => {
+              events.push('db.close')
+            },
+          },
+        }
+        queueMicrotask(() => {
+          ;(openReq.onsuccess as (() => void) | undefined)?.()
+        })
+        return openReq
+      },
+    }
+
+    try {
+      Object.defineProperty(globalThis, 'indexedDB', {
+        value: fakeIndexedDB,
+        configurable: true,
+        writable: true,
+      })
+
+      const { writeIndexedDBKey } = await import('../portfolioDb')
+
+      let resolved = false
+      const writePromise = writeIndexedDBKey('test_key', { ok: true }).then(() => {
+        resolved = true
+      })
+
+      // Flush microtasks through req.onsuccess — must NOT resolve or close db yet
+      await new Promise((r) => setTimeout(r, 10))
+      expect(events).toEqual(['req.onsuccess'])
+      expect(resolved).toBe(false)
+
+      // Now fire tx.oncomplete — must resolve and only then close db
+      expect(triggerComplete).not.toBeNull()
+      triggerComplete!()
+      await writePromise
+      expect(resolved).toBe(true)
+      expect(events).toEqual(['req.onsuccess', 'tx.oncomplete', 'db.close'])
+
+      // Verify tx.onerror rejects cleanly and still closes db
+      events.length = 0
+      mode = 'error'
+      const errPromise = writeIndexedDBKey('test_key_err', { ok: false })
+      await new Promise((r) => setTimeout(r, 10))
+      expect(triggerTxError).not.toBeNull()
+      triggerTxError!()
+      await expect(errPromise).rejects.toThrow('IDB transaction failed')
+      expect(events).toEqual(['req.onsuccess', 'tx.onerror', 'db.close'])
+    } finally {
+      Object.defineProperty(globalThis, 'indexedDB', {
+        value: originalIndexedDB,
+        configurable: true,
+        writable: true,
+      })
+    }
+  })
 })
