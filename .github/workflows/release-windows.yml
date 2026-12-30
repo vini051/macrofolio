@@ -40,6 +40,8 @@ jobs:
         run: npm ci
 
       - name: Build Tauri v2 Windows installers (NSIS & MSI)
+        env:
+          APP_BUILD_NUMBER: ${{ github.run_number }}
         run: npx tauri build
 
       - name: Windows Lifecycle Smoke Test (3 ciclos)

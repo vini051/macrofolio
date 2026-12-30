@@ -158,6 +158,8 @@ jobs:
         run: npm ci
 
       - name: Build frontend bundle
+        env:
+          APP_BUILD_NUMBER: ${{ github.run_number }}
         run: npm run build
 
       - name: Initialize Tauri Android project
@@ -246,6 +248,8 @@ jobs:
           PY
 
       - name: Build Tauri Android APK (aarch64 + armv7)
+        env:
+          APP_BUILD_NUMBER: ${{ github.run_number }}
         run: npx tauri android build --apk --target aarch64 --target armv7 --ci
 
       - name: Align and sign Android APK (Definitive Release Keystore)
