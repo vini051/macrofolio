@@ -915,11 +915,16 @@ export function SettingsPanelContent({
         </div>
       </div>
 
-      {/* Discreet App Version Footer */}
-      <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-3 text-[11px] text-[var(--text-muted)]">
+      {/* Discreet App Version & Build Footer */}
+      <div className="flex flex-wrap items-center justify-center gap-1.5 border-t border-[var(--border-subtle)] pt-3 text-center text-[11px] text-[var(--text-muted)]">
         <span>MacroFolio</span>
+        <span aria-hidden="true">·</span>
         <span id="app-version-label" className="font-mono">
-          v{typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.1.0'}
+          v{__APP_VERSION__}
+        </span>
+        <span aria-hidden="true">·</span>
+        <span id="app-build-label" className="font-mono">
+          build {__APP_BUILD__}
         </span>
       </div>
     </div>
