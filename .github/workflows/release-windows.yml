@@ -42,6 +42,11 @@ jobs:
       - name: Build Tauri v2 Windows installers (NSIS & MSI)
         run: npx tauri build
 
+      - name: Windows Lifecycle Smoke Test (3 ciclos)
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/test-windows-lifecycle.ps1 -ExePath "src-tauri/target/release/macrofolio.exe" -DelaysMs 300,0,150 -ExtraArgs "--software-rendering" -BootTimeoutMs 20000 -ExitTimeoutMs 10000 -PostCloseDrainMs 8000
+
       - name: Resolve release tag
         id: release_meta
         shell: pwsh
