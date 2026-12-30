@@ -914,6 +914,14 @@ export function SettingsPanelContent({
           </button>
         </div>
       </div>
+
+      {/* Discreet App Version Footer */}
+      <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-3 text-[11px] text-[var(--text-muted)]">
+        <span>MacroFolio</span>
+        <span id="app-version-label" className="font-mono">
+          v{typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.1.0'}
+        </span>
+      </div>
     </div>
   )
 }
